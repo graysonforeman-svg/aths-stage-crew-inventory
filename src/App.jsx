@@ -105,6 +105,7 @@ export default function App() {
     invQuery: '', invFilter: 'all', detail: null, notesDraft: null,
     newName: '', newCat: 'Audio', newLoc: '', newMode: 'gen', newCode: '', newErr: '', created: null, labelSize: '50x30',
     adminTab: 'items', adminFilter: 'all', newLocName: '', logQuery: '', logPerson: '', grantId: '',
+    crewQuery: '', newCrewName: '', newCrewId: '', newCrewAdmin: false, crewErr: '', actorQuery: '', newActorName: '', actorErr: '', edit: null,
     toast: null,
   });
   const set = useCallback((p) => setUiRaw(s => ({ ...s, ...(typeof p === 'function' ? p(s) : p) })), []);
@@ -155,7 +156,7 @@ export default function App() {
   const admin = !!(data && data.me.admin);
   const me = data ? data.me : null;
   const find = useCallback((c) => (dataRef.current ? dataRef.current.items.find(i => i.code === c) : null), []);
-  const people = useMemo(() => data ? [...new Set([...data.people, ...items.map(i => i.lastTo).filter(Boolean)])].sort() : [], [data, items]);
+  const people = useMemo(() => data ? [...new Set(data.people)].sort((a, b) => a.localeCompare(b)) : [], [data]);
 
   // ---------- navigation
   const go = (screen) => set(s => ({ screen, sheet: null, detail: deskRef.current ? null : s.detail, created: screen === 'new' ? null : s.created }));
@@ -564,11 +565,25 @@ export default function App() {
     data.log.forEach(e => [e.to, e.by].forEach(n => n && (freq[n] = (freq[n] || 0) + 1)));
     const topPeople = Object.keys(freq).sort((a, b) => freq[b] - freq[a]).slice(0, 10);
     const holding = ui.logPerson ? items.filter(i => i.status === 'out' && i.holder === ui.logPerson).map(i => i.name) : [];
-    const grant = async () => {
-      const id = ui.grantId;
-      if (id.length < 1 || id.length > 7) return toast('IDs are up to 7 digits');
-      if (await run('/admins', { method: 'POST', body: { id } })) { set({ grantId: '' }); toast(`${id} is now an admin`); }
+    const addCrew = async () => {
+      const name = ui.newCrewName.trim().replace(/\s+/g, ' '), id = ui.newCrewId;
+      if (name.split(' ').length < 2) return set({ crewErr: 'Enter their first and last name.' });
+      if (id.length < 1) return set({ crewErr: 'Enter their ID number (up to 7 digits).' });
+      try { setData(await api('/crew', { method: 'POST', body: { name, id, admin: ui.newCrewAdmin } })); set({ newCrewName: '', newCrewId: '', newCrewAdmin: false, crewErr: '' }); toast(`${name} added to crew`); }
+      catch (e) { set({ crewErr: e.message }); }
     };
+    const addActor = async () => {
+      const name = ui.newActorName.trim().replace(/\s+/g, ' ');
+      if (name.length < 2) return set({ actorErr: 'Enter a name.' });
+      try { setData(await api('/roster', { method: 'POST', body: { name } })); set({ newActorName: '', actorErr: '' }); toast(`${name} added`); }
+      catch (e) { set({ actorErr: e.message }); }
+    };
+    const cq = ui.crewQuery.trim().toLowerCase();
+    const crewList = (data.users || []).filter(u => !cq || u.name.toLowerCase().includes(cq) || u.id.includes(cq));
+    const crewNames = new Set((data.users || []).map(u => u.name.toLowerCase()));
+    const aq = ui.actorQuery.trim().toLowerCase();
+    const actorList = (data.roster || []).filter(n => !crewNames.has(n.toLowerCase())).filter(n => !aq || n.toLowerCase().includes(aq)).sort((a, b) => a.localeCompare(b));
+    const holdingOf = (n) => items.filter(i => i.status === 'out' && i.holder === n).length;
     const addLoc = async () => {
       const n = ui.newLocName.trim();
       if (!n || data.locs.some(l => l.toLowerCase() === n.toLowerCase())) return;
@@ -578,7 +593,7 @@ export default function App() {
       <div className="scroll" style={{ display: 'flex', flexDirection: 'column' }}>
         <div className="sticky-h" style={{ paddingLeft: PX, paddingRight: PX, paddingTop: desk ? 28 : 14 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}><h1 className="h">Admin</h1><i className="ph ph-shield-check" style={{ fontSize: 22, color: 'var(--aci)' }} /></div>
-          <Seg value={ui.adminTab} onPick={k => set({ adminTab: k })} opts={[{ key: 'items', label: 'Last out' }, { key: 'log', label: 'Log' }, { key: 'locs', label: 'Places' }, { key: 'crew', label: 'Crew' }]} />
+          <Seg value={ui.adminTab} onPick={k => set({ adminTab: k })} opts={[{ key: 'items', label: 'Last out' }, { key: 'log', label: 'Log' }, { key: 'locs', label: 'Places' }, { key: 'crew', label: 'Crew' }, { key: 'actors', label: 'Actors' }]} />
         </div>
         <div style={{ padding: `4px ${PX} 20px`, display: 'flex', flexDirection: 'column', gap: 12 }}>
           {ui.adminTab === 'items' && (<>
@@ -631,22 +646,62 @@ export default function App() {
             </form>
           </>)}
           {ui.adminTab === 'crew' && (<>
-            <div style={{ fontSize: 13, color: 'var(--mut)', lineHeight: 1.45, padding: '0 4px' }}>Admins can create tags, print labels and see this panel. Everyone can check gear in and out.</div>
+            <div style={{ fontSize: 13, color: 'var(--mut)', lineHeight: 1.45, padding: '0 4px' }}>Crew sign in with their name and ID. Admins can create tags, print labels and see this panel. Everyone can check gear in and out.</div>
+            <button className="card" onClick={() => run('/settings', { method: 'POST', body: { crewLock: !data.settings?.crewLock } })} style={{ flexDirection: 'row', alignItems: 'center', gap: 12, padding: '12px 14px', border: 0, color: 'var(--ink)', textAlign: 'left' }}>
+              <div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 15, fontWeight: 500 }}>Only listed crew can sign in</div><div style={{ fontSize: 12, color: 'var(--fnt)', marginTop: 2 }}>{data.settings?.crewLock ? 'On: IDs must be on this list, and the name has to match.' : 'Off: anyone with a name and ID can sign in and is added here.'}</div></div>
+              <span className={`switch${data.settings?.crewLock ? ' on' : ''}`}><span /></span>
+            </button>
+            {(data.users || []).length > 6 && <div style={{ position: 'relative' }}><i className="ph ph-magnifying-glass" style={{ position: 'absolute', left: 16, top: 15, color: 'var(--fnt)', fontSize: 17 }} />
+              <input className="input" type="search" style={{ height: 48, paddingLeft: 42, borderRadius: 999 }} value={ui.crewQuery} onChange={e => set({ crewQuery: e.target.value })} placeholder="Search crew by name or ID" /></div>}
             <div className="card">
-              {(data.users || []).map(u => {
-                const on = (data.adminIds || []).includes(u.id);
+              {crewList.map(u => {
+                const on = (data.adminIds || []).includes(u.id), owner = (data.ownerIds || []).includes(u.id);
                 return (
-                  <div key={u.id} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 10px 10px 14px', borderTop: '1px solid var(--hr)', marginTop: -1 }}>
-                    <div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 15, fontWeight: 500 }}>{u.name}</div><div style={{ fontSize: 12, color: 'var(--fnt)', marginTop: 2 }}><span className="mono">{u.id}</span> · {u.seen ? 'Last in ' + fmt(u.seen) : 'Never signed in'}</div></div>
-                    <button onClick={() => (data.ownerIds || []).includes(u.id) ? toast(`${u.id} is a permanent admin`) : run(`/admins/${u.id}/toggle`, { method: 'POST' })} style={{ height: 32, padding: '0 12px', border: `1px solid ${on ? 'var(--ac)' : 'var(--hr)'}`, borderRadius: 999, background: on ? 'var(--act)' : 'transparent', color: on ? 'var(--onac)' : 'var(--ink)', fontSize: 12, fontWeight: 500 }}>{on ? 'Admin' : 'Make admin'}</button>
+                  <div key={u.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 8px 10px 14px', borderTop: '1px solid var(--hr)', marginTop: -1 }}>
+                    <div className="avatar">{ini(u.name)}</div>
+                    <div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 15, fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{u.name}{u.id === me.id ? ' (you)' : ''}</div><div style={{ fontSize: 12, color: 'var(--fnt)', marginTop: 2 }}><span className="mono">{u.id}</span> · {u.seen ? 'Last in ' + fmt(u.seen) : 'Never signed in'}</div></div>
+                    <button onClick={() => owner ? toast(`${u.id} is a permanent admin`) : run(`/admins/${u.id}/toggle`, { method: 'POST' })} style={{ height: 32, padding: '0 12px', border: `1px solid ${on ? 'var(--ac)' : 'var(--hr)'}`, borderRadius: 999, background: on ? 'var(--act)' : 'transparent', color: on ? 'var(--onac)' : 'var(--ink)', fontSize: 12, fontWeight: 500, flex: 'none' }}>{on ? 'Admin' : 'Make admin'}</button>
+                    <button className="icon-btn" title={`Edit ${u.name}`} style={{ width: 34, height: 34, fontSize: 15, border: 0 }} onClick={() => set({ sheet: 'editPerson', edit: { kind: 'crew', key: u.id, name: u.name === 'Not signed in yet' ? '' : u.name, id: u.id, owner, self: u.id === me.id, confirm: false, err: '' } })}><i className="ph ph-pencil-simple" /></button>
                   </div>
                 );
               })}
+              {!crewList.length && <div style={{ padding: 14, color: 'var(--mut)', fontSize: 14 }}>{cq ? 'No crew match that.' : 'No crew yet.'}</div>}
             </div>
-            <form style={{ display: 'flex', gap: 8 }} onSubmit={e => { e.preventDefault(); grant(); }}>
-              <input className="input mono" style={{ height: 48, flex: 1 }} value={ui.grantId} onChange={e => set({ grantId: e.target.value.replace(/\D/g, '').slice(0, 7) })} placeholder="Make an ID admin" inputMode="numeric" />
-              <button className="btn-p" type="submit" style={{ height: 48, fontSize: 14 }}>Grant</button>
+            <form className="card" style={{ padding: 14, gap: 10 }} onSubmit={e => { e.preventDefault(); addCrew(); }}>
+              <div style={{ fontSize: 14, fontWeight: 500 }}>Add a crew member</div>
+              <div style={{ display: 'grid', gridTemplateColumns: desk ? '1fr 180px' : '1fr', gap: 8 }}>
+                <input className="input" style={{ height: 46 }} value={ui.newCrewName} onChange={e => set({ newCrewName: e.target.value, crewErr: '' })} placeholder="First and last name" autoComplete="off" />
+                <input className="input mono" style={{ height: 46, letterSpacing: '.18em' }} value={ui.newCrewId} onChange={e => set({ newCrewId: e.target.value.replace(/\D/g, '').slice(0, 7), crewErr: '' })} placeholder="ID number" inputMode="numeric" />
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'space-between' }}>
+                <Chip sm on={ui.newCrewAdmin} onClick={(e) => { e.preventDefault(); set({ newCrewAdmin: !ui.newCrewAdmin }); }}><i className={ui.newCrewAdmin ? 'ph-fill ph-shield-check' : 'ph ph-shield'} />Admin</Chip>
+                <button className="btn-p" type="submit" style={{ height: 44, fontSize: 14 }}><i className="ph ph-user-plus" />Add to crew</button>
+              </div>
+              {ui.crewErr && <div className="err"><i className="ph ph-warning-circle" />{ui.crewErr}</div>}
             </form>
+          </>)}
+          {ui.adminTab === 'actors' && (<>
+            <div style={{ fontSize: 13, color: 'var(--mut)', lineHeight: 1.45, padding: '0 4px' }}>Actors and anyone else who borrows gear. They show up as name suggestions at check-out. New names are added automatically when gear is checked out to them.</div>
+            <div style={{ position: 'relative' }}><i className="ph ph-magnifying-glass" style={{ position: 'absolute', left: 16, top: 15, color: 'var(--fnt)', fontSize: 17 }} />
+              <input className="input" type="search" style={{ height: 48, paddingLeft: 42, borderRadius: 999 }} value={ui.actorQuery} onChange={e => set({ actorQuery: e.target.value })} placeholder="Search actors" /></div>
+            <div className="card">
+              {actorList.map(n => {
+                const h = holdingOf(n);
+                return (
+                  <div key={n} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 8px 10px 14px', borderTop: '1px solid var(--hr)', marginTop: -1 }}>
+                    <div className="avatar">{ini(n)}</div>
+                    <div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 15, fontWeight: 500 }}>{n}</div><div style={{ fontSize: 12, color: h ? 'var(--aci)' : 'var(--fnt)', marginTop: 2 }}>{h ? `Has ${h} item${h > 1 ? 's' : ''} out` : 'Nothing out'}</div></div>
+                    <button className="icon-btn" title={`Edit ${n}`} style={{ width: 34, height: 34, fontSize: 15, border: 0 }} onClick={() => set({ sheet: 'editPerson', edit: { kind: 'actor', key: n, name: n, confirm: false, err: '' } })}><i className="ph ph-pencil-simple" /></button>
+                  </div>
+                );
+              })}
+              {!actorList.length && <div style={{ padding: 14, color: 'var(--mut)', fontSize: 14 }}>{aq ? 'No one matches that.' : 'No actors yet. Add them below.'}</div>}
+            </div>
+            <form style={{ display: 'flex', gap: 8 }} onSubmit={e => { e.preventDefault(); addActor(); }}>
+              <input className="input" style={{ height: 48, flex: 1 }} value={ui.newActorName} onChange={e => set({ newActorName: e.target.value, actorErr: '' })} placeholder="Add an actor’s name" autoComplete="off" />
+              <button className="btn-p" type="submit" style={{ height: 48, fontSize: 14 }}>Add</button>
+            </form>
+            {ui.actorErr && <div className="err"><i className="ph ph-warning-circle" />{ui.actorErr}</div>}
           </>)}
         </div>
       </div>
@@ -674,6 +729,51 @@ export default function App() {
       <div className="chips">{people.filter(n => !pq || n.toLowerCase().includes(pq)).slice(0, 10).map(n => <Chip key={n} on={n === ui.personDraft} onClick={() => set({ personDraft: n })}>{n}</Chip>)}</div>
       {pq.length > 1 && !people.some(p => p.toLowerCase() === pq) && <div style={{ fontSize: 12, color: 'var(--mut)' }}>New name — they’ll be added to the roster.</div>}
       <button className="btn-p" disabled={pq.length < 2} onClick={startBatch}><i className="ph ph-barcode" />Start scanning</button>
+    </>);
+  } else if (ui.sheet === 'editPerson' && ui.edit) {
+    const ed = ui.edit, crew = ed.kind === 'crew';
+    const setEd = (p) => set(s => ({ edit: { ...s.edit, ...p } }));
+    const holds = items.filter(i => i.status === 'out' && i.holder === ed.key).length;
+    const save = async () => {
+      const name = ed.name.trim().replace(/\s+/g, ' ');
+      try {
+        const r = crew
+          ? await api(`/crew/${ed.key}`, { method: 'PATCH', body: { name, id: ed.id } })
+          : await api('/roster', { method: 'PATCH', body: { from: ed.key, to: name } });
+        setData(r); set({ sheet: null, edit: null }); toast(`Saved ${name}`);
+      } catch (e) { setEd({ err: e.message }); }
+    };
+    const del = async () => {
+      try {
+        const r = crew ? await api(`/crew/${ed.key}`, { method: 'DELETE' }) : await api(`/roster/${encodeURIComponent(ed.key)}`, { method: 'DELETE' });
+        setData(r); set({ sheet: null, edit: null }); toast(`Removed ${ed.name || ed.key}`);
+      } catch (e) { setEd({ err: e.message, confirm: false }); }
+    };
+    sheet = (<>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+        <div><div style={{ fontSize: 12, color: 'var(--aci)' }}>{crew ? 'Crew member' : 'Actor'}</div><div style={{ fontSize: 22, fontWeight: 500, marginTop: 2 }}>Edit {ed.key && !crew ? ed.key : (ed.name || ed.id)}</div></div>
+        <button className="icon-btn" title="Close" style={{ width: 36, height: 36 }} onClick={() => set({ sheet: null, edit: null })}><i className="ph ph-x" /></button>
+      </div>
+      <form style={{ display: 'flex', flexDirection: 'column', gap: 12 }} onSubmit={e => { e.preventDefault(); save(); }}>
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}><span className="lbl">{crew ? 'Full name' : 'Name'}</span>
+          <input className="input" value={ed.name} onChange={e => setEd({ name: e.target.value, err: '' })} placeholder={crew ? 'First and last name' : 'Actor’s name'} autoComplete="off" /></label>
+        {crew && <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}><span className="lbl">ID number{ed.owner ? ' · permanent admin' : ''}</span>
+          <input className="input mono" disabled={ed.owner} value={ed.id} onChange={e => setEd({ id: e.target.value.replace(/\D/g, '').slice(0, 7), err: '' })} inputMode="numeric" style={{ letterSpacing: '.24em', opacity: ed.owner ? .6 : 1 }} /></label>}
+        <div style={{ fontSize: 12, color: 'var(--mut)', lineHeight: 1.45 }}>Renaming also updates their name on gear they have out and in the history log.</div>
+        {ed.err && <div className="err"><i className="ph ph-warning-circle" />{ed.err}</div>}
+        <button className="btn-p" type="submit"><i className="ph ph-check" />Save changes</button>
+      </form>
+      {!(crew && (ed.owner || ed.self)) && (ed.confirm ? (
+        <div style={{ padding: 14, borderRadius: 'var(--radius-lg)', background: 'var(--bg)', boxShadow: '0 0 0 1px var(--aci)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ fontSize: 14, lineHeight: 1.45 }}>Remove <b style={{ fontWeight: 600 }}>{ed.name || ed.key}</b>{crew ? ' from the crew list? They’ll be signed out.' : '?'}{holds ? ` They still have ${holds} item${holds > 1 ? 's' : ''} checked out. Those stay checked out to them.` : ''} Past history is kept.</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <button className="btn-p" style={{ height: 46, fontSize: 14 }} onClick={del}><i className="ph ph-trash" />Remove</button>
+            <button className="btn-s" style={{ height: 46, fontSize: 14 }} onClick={() => setEd({ confirm: false })}>Cancel</button>
+          </div>
+        </div>
+      ) : (
+        <button className="btn-s" style={{ color: 'var(--aci)' }} onClick={() => setEd({ confirm: true })}><i className="ph ph-trash" />{crew ? 'Remove from crew' : 'Remove actor'}</button>
+      ))}
     </>);
   } else if (ui.sheet === 'scancode') {
     sheet = (<>

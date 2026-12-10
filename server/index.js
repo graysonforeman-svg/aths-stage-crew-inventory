@@ -25,6 +25,7 @@ const pool = new pg.Pool({
 });
 
 let SECRET = process.env.SESSION_SECRET || '';
+const SETTINGS = { crewLock: false };
 
 async function migrate() {
   await pool.query(`
@@ -49,6 +50,8 @@ async function migrate() {
     await pool.query(`INSERT INTO settings(k,v) VALUES('seeded','1')`);
   }
   for (const id of OWNER_IDS) await pool.query(`INSERT INTO admins(id) VALUES($1) ON CONFLICT DO NOTHING`, [id]);
+  const lock = await pool.query(`SELECT v FROM settings WHERE k='crewLock'`);
+  SETTINGS.crewLock = lock.rowCount ? lock.rows[0].v === '1' : false;
   if (!SECRET) {
     const r = await pool.query(`SELECT v FROM settings WHERE k='secret'`);
     if (r.rowCount) SECRET = r.rows[0].v;
@@ -93,7 +96,9 @@ const auth = wrap(async (req, res, next) => {
   const h = req.get('authorization') || '';
   const u = verify(h.startsWith('Bearer ') ? h.slice(7) : '');
   if (!u) throw new HttpErr(401, 'Please sign in again.');
-  req.user = u;
+  const row = await pool.query(`SELECT name FROM users WHERE id=$1`, [u.id]);
+  if (!row.rowCount && !OWNER_IDS.includes(u.id)) throw new HttpErr(401, 'Your crew account was removed. Ask an admin.');
+  req.user = { id: u.id, name: row.rowCount ? row.rows[0].name : u.name };
   req.admin = await isAdminId(u.id);
   next();
 });
@@ -132,6 +137,8 @@ async function state(req) {
     ]);
     out.users = users.rows.map(u => ({ id: u.id, name: u.name, seen: u.seen ? Number(u.seen) : null }));
     out.adminIds = [...new Set([...OWNER_IDS, ...admins.rows.map(r => r.id)])];
+    out.roster = roster.rows.map(r => r.name);
+    out.settings = { ...SETTINGS };
   }
   return out;
 }
@@ -159,10 +166,22 @@ app.post('/api/login', wrap(async (req, res) => {
   const id = String(req.body.id || '').replace(/\D/g, '');
   if (name.split(' ').length < 2) bad('Enter your first and last name.');
   if (id.length < 1 || id.length > 7) bad('Enter your ID number (up to 7 digits).');
-  await pool.query(`INSERT INTO users(id,name,seen) VALUES($1,$2,$3) ON CONFLICT (id) DO UPDATE SET name=$2, seen=$3`, [id, name, Date.now()]);
-  req.user = { id, name };
+  const norm = (x) => x.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const ex = await pool.query(`SELECT name FROM users WHERE id=$1`, [id]);
+  let finalName = name;
+  if (ex.rowCount && ex.rows[0].name !== 'Not signed in yet') {
+    if (SETTINGS.crewLock && norm(ex.rows[0].name) !== norm(name)) bad('That name and ID don’t match our crew list.');
+    finalName = ex.rows[0].name; // admin-managed name wins
+    await pool.query(`UPDATE users SET seen=$2 WHERE id=$1`, [id, Date.now()]);
+  } else if (ex.rowCount) {
+    await pool.query(`UPDATE users SET name=$2, seen=$3 WHERE id=$1`, [id, name, Date.now()]);
+  } else {
+    if (SETTINGS.crewLock && !OWNER_IDS.includes(id)) bad('That ID isn’t on the crew list. Ask an admin to add you.');
+    await pool.query(`INSERT INTO users(id,name,seen) VALUES($1,$2,$3)`, [id, name, Date.now()]);
+  }
+  req.user = { id, name: finalName };
   req.admin = await isAdminId(id);
-  await sendState(req, res, { token: sign({ id, name }) });
+  await sendState(req, res, { token: sign({ id, name: finalName }) });
 }));
 
 app.get('/api/state', auth, wrap(async (req, res) => {
@@ -291,6 +310,101 @@ app.post('/api/admins', auth, adminOnly, wrap(async (req, res) => {
   if (id.length < 1 || id.length > 7) bad('IDs are up to 7 digits');
   await pool.query(`INSERT INTO admins(id) VALUES($1) ON CONFLICT DO NOTHING`, [id]);
   await pool.query(`INSERT INTO users(id,name,seen) VALUES($1,'Not signed in yet',NULL) ON CONFLICT DO NOTHING`, [id]);
+  await sendState(req, res);
+}));
+
+// ---------- people management (admins)
+const NAME_COLS = [['items', 'holder'], ['items', 'last_to'], ['items', 'last_by'], ['log', 'to_name'], ['log', 'from_name'], ['log', 'by_name']];
+async function renameEverywhere(c, from, to) {
+  if (!from || from === to) return;
+  for (const [t, col] of NAME_COLS) await c.query(`UPDATE ${t} SET ${col}=$2 WHERE ${col}=$1`, [from, to]);
+}
+const fullName = (n) => { const v = clean(n, 60); if (v.length < 2) bad('Enter a name.'); return v; };
+const crewName = (n) => { const v = fullName(n); if (v.split(' ').length < 2) bad('Enter a first and last name.'); return v; };
+const crewId = (x) => { const v = String(x || '').replace(/\D/g, ''); if (v.length < 1 || v.length > 7) bad('IDs are 1–7 digits.'); return v; };
+
+app.post('/api/crew', auth, adminOnly, wrap(async (req, res) => {
+  const name = crewName(req.body.name), id = crewId(req.body.id);
+  await tx(async (c) => {
+    const ex = await c.query(`SELECT name FROM users WHERE id=$1`, [id]);
+    if (ex.rowCount && ex.rows[0].name !== 'Not signed in yet') bad(`ID ${id} already belongs to ${ex.rows[0].name}.`);
+    await c.query(`INSERT INTO users(id,name,seen) VALUES($1,$2,NULL) ON CONFLICT (id) DO UPDATE SET name=$2`, [id, name]);
+    if (req.body.admin) await c.query(`INSERT INTO admins(id) VALUES($1) ON CONFLICT DO NOTHING`, [id]);
+  });
+  await sendState(req, res);
+}));
+
+app.patch('/api/crew/:id', auth, adminOnly, wrap(async (req, res) => {
+  const oldId = String(req.params.id);
+  await tx(async (c) => {
+    const ex = await c.query(`SELECT * FROM users WHERE id=$1 FOR UPDATE`, [oldId]);
+    if (!ex.rowCount) throw new HttpErr(404, 'Crew member not found.');
+    const cur = ex.rows[0];
+    const name = req.body.name != null ? crewName(req.body.name) : cur.name;
+    const id = req.body.id != null ? crewId(req.body.id) : oldId;
+    if (id !== oldId) {
+      if (OWNER_IDS.includes(oldId)) bad(`${oldId} is a permanent admin ID and can’t be changed.`);
+      const taken = await c.query(`SELECT name FROM users WHERE id=$1`, [id]);
+      if (taken.rowCount) bad(`ID ${id} already belongs to ${taken.rows[0].name}.`);
+      await c.query(`UPDATE users SET id=$2 WHERE id=$1`, [oldId, id]);
+      const wasAdmin = await c.query(`DELETE FROM admins WHERE id=$1 RETURNING id`, [oldId]);
+      if (wasAdmin.rowCount) await c.query(`INSERT INTO admins(id) VALUES($1) ON CONFLICT DO NOTHING`, [id]);
+      await c.query(`UPDATE log SET by_id=$2 WHERE by_id=$1`, [oldId, id]);
+    }
+    if (name !== cur.name) {
+      await c.query(`UPDATE users SET name=$2 WHERE id=$1`, [id, name]);
+      if (cur.name !== 'Not signed in yet') await renameEverywhere(c, cur.name, name);
+    }
+  });
+  await sendState(req, res);
+}));
+
+app.delete('/api/crew/:id', auth, adminOnly, wrap(async (req, res) => {
+  const id = String(req.params.id);
+  if (OWNER_IDS.includes(id)) bad(`${id} is a permanent admin and can’t be removed.`);
+  if (id === req.user.id) bad('You can’t remove yourself.');
+  await tx(async (c) => {
+    const isAdm = await c.query(`SELECT 1 FROM admins WHERE id=$1`, [id]);
+    if (isAdm.rowCount) {
+      const n = await c.query(`SELECT count(*)::int n FROM admins`);
+      if (n.rows[0].n <= 1) bad('There has to be at least one admin');
+      await c.query(`DELETE FROM admins WHERE id=$1`, [id]);
+    }
+    await c.query(`DELETE FROM users WHERE id=$1`, [id]);
+  });
+  await sendState(req, res);
+}));
+
+app.post('/api/settings', auth, adminOnly, wrap(async (req, res) => {
+  if (typeof req.body.crewLock === 'boolean') {
+    SETTINGS.crewLock = req.body.crewLock;
+    await pool.query(`INSERT INTO settings(k,v) VALUES('crewLock',$1) ON CONFLICT (k) DO UPDATE SET v=$1`, [SETTINGS.crewLock ? '1' : '0']);
+  }
+  await sendState(req, res);
+}));
+
+app.post('/api/roster', auth, adminOnly, wrap(async (req, res) => {
+  const name = fullName(req.body.name);
+  const ex = await pool.query(`SELECT 1 FROM roster WHERE lower(name)=lower($1)`, [name]);
+  if (ex.rowCount) bad(`${name} is already on the list.`);
+  await pool.query(`INSERT INTO roster(name) VALUES($1)`, [name]);
+  await sendState(req, res);
+}));
+
+app.patch('/api/roster', auth, adminOnly, wrap(async (req, res) => {
+  const from = clean(req.body.from, 60), to = fullName(req.body.to);
+  await tx(async (c) => {
+    const dup = await c.query(`SELECT name FROM roster WHERE lower(name)=lower($1) AND name<>$2`, [to, from]);
+    if (dup.rowCount) bad(`${dup.rows[0].name} is already on the list.`);
+    const r = await c.query(`UPDATE roster SET name=$2 WHERE name=$1`, [from, to]);
+    if (!r.rowCount) await c.query(`INSERT INTO roster(name) VALUES($1) ON CONFLICT DO NOTHING`, [to]);
+    await renameEverywhere(c, from, to);
+  });
+  await sendState(req, res);
+}));
+
+app.delete('/api/roster/:name', auth, adminOnly, wrap(async (req, res) => {
+  await pool.query(`DELETE FROM roster WHERE name=$1`, [String(req.params.name)]);
   await sendState(req, res);
 }));
 
