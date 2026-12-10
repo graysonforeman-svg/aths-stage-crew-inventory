@@ -248,13 +248,42 @@ app.patch('/api/items/:code', auth, wrap(async (req, res) => {
     if (!req.admin) throw new HttpErr(403, 'Admins only.');
     await pool.query(`UPDATE items SET cond='good' WHERE code=$1`, [code]);
   }
-  if (req.admin && typeof req.body.name === 'string' && clean(req.body.name)) await pool.query(`UPDATE items SET name=$2 WHERE code=$1`, [code, clean(req.body.name)]);
   await sendState(req, res);
+}));
+
+// Admin edit: name, category, home location, and the barcode code itself.
+app.put('/api/items/:code', auth, adminOnly, wrap(async (req, res) => {
+  const code = String(req.params.code).toUpperCase();
+  const name = clean(req.body.name, 60);
+  if (!name) bad('Give the item a name.');
+  const cat = CATS.includes(req.body.cat) ? req.body.cat : null;
+  const home = clean(req.body.home, 60);
+  const newCode = clean(req.body.code ?? code, 64).toUpperCase();
+  if (!newCode) bad('The barcode can’t be empty.');
+  const finalCode = await tx(async (c) => {
+    const it = await getItem(c, code, true);
+    if (!it) throw new HttpErr(404, 'That item no longer exists.');
+    if (newCode !== code) {
+      const ex = await getItem(c, newCode);
+      if (ex) bad(`${newCode} is already ${ex.name}.`);
+      await c.query(`UPDATE items SET code=$2 WHERE code=$1`, [code, newCode]);
+      await c.query(`UPDATE log SET code=$2 WHERE code=$1`, [code, newCode]);
+    }
+    await c.query(`UPDATE items SET name=$2, cat=COALESCE($3, cat), home=COALESCE(NULLIF($4,''), home) WHERE code=$1`, [newCode, name, cat, home]);
+    if (home) await c.query(`INSERT INTO locations(name) SELECT $1::text WHERE NOT EXISTS (SELECT 1 FROM locations WHERE lower(name)=lower($1::text))`, [home]);
+    return newCode;
+  });
+  await sendState(req, res, { code: finalCode });
 }));
 
 app.delete('/api/items/:code', auth, adminOnly, wrap(async (req, res) => {
   const code = String(req.params.code).toUpperCase();
-  await pool.query(`DELETE FROM items WHERE code=$1`, [code]);
+  await tx(async (c) => {
+    const it = await getItem(c, code, true);
+    if (!it) return;
+    await c.query(`DELETE FROM items WHERE code=$1`, [code]);
+    await c.query(`INSERT INTO log(t,code,type,by_name,by_id,note,loc) VALUES($1,$2,'delete',$3,$4,$5,$6)`, [Date.now(), code, req.user.name, req.user.id, it.name, it.status === 'out' ? null : it.loc]);
+  });
   await sendState(req, res);
 }));
 

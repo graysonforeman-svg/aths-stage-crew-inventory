@@ -51,6 +51,7 @@ function LogRow({ e, items, short }) {
   let r;
   if (e.type === 'out') r = { bg: 'var(--act)', c: 'var(--aci)', icon: 'ph ph-arrow-up-right', title: `${name} → ${e.to}`, short: `Checked out to ${e.to}${e.from ? ' from ' + e.from : ''}`, sub: `by ${e.by} · ${fmt(e.t)}` };
   else if (e.type === 'in') r = { bg: 'var(--bg)', c: 'var(--ink)', icon: 'ph ph-arrow-down-left', title: `${name} in · ${e.loc}${flag}`, short: `Checked in to ${e.loc}${e.from ? ' from ' + e.from : ''}${flag}`, sub: `by ${e.by} · ${fmt(e.t)}${e.note ? ' · “' + e.note + '”' : ''}` };
+  else if (e.type === 'delete') r = { bg: 'transparent', c: 'var(--aci)', icon: 'ph ph-trash', title: `${e.note || e.code} deleted`, short: 'Item deleted', sub: `${e.code} · by ${e.by} · ${fmt(e.t)}` };
   else r = { bg: 'transparent', c: 'var(--ink)', icon: 'ph ph-tag', title: `${name} tagged · ${e.loc}`, short: `Tagged, home is ${e.loc}`, sub: `by ${e.by} · ${fmt(e.t)}` };
   return (
     <div className="log-row">
@@ -105,7 +106,7 @@ export default function App() {
     invQuery: '', invFilter: 'all', detail: null, notesDraft: null,
     newName: '', newCat: 'Audio', newLoc: '', newMode: 'gen', newCode: '', newErr: '', created: null, labelSize: '50x30',
     adminTab: 'items', adminFilter: 'all', newLocName: '', logQuery: '', logPerson: '', grantId: '',
-    crewQuery: '', newCrewName: '', newCrewId: '', newCrewAdmin: false, crewErr: '', actorQuery: '', newActorName: '', actorErr: '', edit: null,
+    crewQuery: '', newCrewName: '', newCrewId: '', newCrewAdmin: false, crewErr: '', actorQuery: '', newActorName: '', actorErr: '', edit: null, itemEdit: null,
     toast: null,
   });
   const set = useCallback((p) => setUiRaw(s => ({ ...s, ...(typeof p === 'function' ? p(s) : p) })), []);
@@ -475,7 +476,10 @@ export default function App() {
         {desk
           ? <button className="icon-btn" title="Close" style={{ alignSelf: 'flex-end', width: 36, height: 36 }} onClick={closeDetail}><i className="ph ph-x" /></button>
           : <button onClick={() => set({ screen: ui.prev || 'home' })} style={{ alignSelf: 'flex-start', height: 36, padding: '0 14px 0 8px', border: '1px solid var(--hr)', borderRadius: 999, background: 'transparent', color: 'var(--ink)', fontSize: 14, display: 'flex', alignItems: 'center', gap: 4 }}><i className="ph ph-caret-left" style={{ fontSize: 16 }} />{{ home: 'Home', inventory: 'Items', admin: 'Admin', scan: 'Scan', new: 'New tag' }[ui.prev] || 'Back'}</button>}
-        <div style={{ padding: '0 4px', flex: 'none' }}><div className="mono" style={{ fontSize: 12, color: 'var(--mut)' }}>{di.code} · {di.cat}</div><div style={{ fontSize: 28, fontWeight: 500, letterSpacing: '-.02em', marginTop: 4, lineHeight: 1.1 }}>{di.name}</div></div>
+        <div style={{ padding: '0 4px', flex: 'none', display: 'flex', gap: 12, alignItems: 'flex-start' }}>
+          <div style={{ flex: 1, minWidth: 0 }}><div className="mono" style={{ fontSize: 12, color: 'var(--mut)' }}>{di.code} · {di.cat}</div><div style={{ fontSize: 28, fontWeight: 500, letterSpacing: '-.02em', marginTop: 4, lineHeight: 1.1 }}>{di.name}</div></div>
+          {admin && <button className="btn-s" style={{ height: 36, fontSize: 13, borderRadius: 999, padding: '0 12px', flex: 'none' }} onClick={() => set({ sheet: 'editItem', itemEdit: { code: di.code, name: di.name, cat: di.cat, home: di.home || di.loc || '', newCode: di.code, confirm: false, err: '' } })}><i className="ph ph-pencil-simple" />Edit</button>}
+        </div>
         <StatusCard item={di} />
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
           <button className="btn-p" style={{ height: 50, fontSize: 15 }} onClick={() => openItemSheet(di.code, di.status === 'in' ? 'out' : 'in')}><i className={di.status === 'in' ? 'ph ph-arrow-up-right' : 'ph ph-arrow-down-left'} />{di.status === 'in' ? 'Check out' : 'Check in'}</button>
@@ -729,6 +733,56 @@ export default function App() {
       <div className="chips">{people.filter(n => !pq || n.toLowerCase().includes(pq)).slice(0, 10).map(n => <Chip key={n} on={n === ui.personDraft} onClick={() => set({ personDraft: n })}>{n}</Chip>)}</div>
       {pq.length > 1 && !people.some(p => p.toLowerCase() === pq) && <div style={{ fontSize: 12, color: 'var(--mut)' }}>New name — they’ll be added to the roster.</div>}
       <button className="btn-p" disabled={pq.length < 2} onClick={startBatch}><i className="ph ph-barcode" />Start scanning</button>
+    </>);
+  } else if (ui.sheet === 'editItem' && ui.itemEdit) {
+    const ie = ui.itemEdit, cur = items.find(i => i.code === ie.code);
+    const setIe = (p) => set(s => ({ itemEdit: { ...s.itemEdit, ...p } }));
+    const codeChanged = ie.newCode.trim().toUpperCase() !== ie.code;
+    const saveItem = async () => {
+      if (!ie.name.trim()) return setIe({ err: 'Give the item a name.' });
+      try {
+        const r = await api(`/items/${encodeURIComponent(ie.code)}`, { method: 'PUT', body: { name: ie.name.trim(), cat: ie.cat, home: ie.home, code: ie.newCode.trim().toUpperCase() } });
+        setData(r); set(s => ({ sheet: null, itemEdit: null, detail: s.detail === ie.code ? r.code : s.detail, created: s.created === ie.code ? r.code : s.created }));
+        toast(codeChanged ? `Saved. Reprint the label for ${r.code}` : `Saved ${ie.name.trim()}`);
+      } catch (e) { setIe({ err: e.message }); }
+    };
+    const delItem = async () => {
+      try {
+        const r = await api(`/items/${encodeURIComponent(ie.code)}`, { method: 'DELETE' });
+        setData(r);
+        set(s => ({ sheet: null, itemEdit: null, detail: null, screen: s.screen === 'detail' ? (s.prev || 'inventory') : s.screen }));
+        toast(`Deleted ${ie.name || ie.code}`);
+      } catch (e) { setIe({ err: e.message, confirm: false }); }
+    };
+    sheet = (<>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+        <div><div className="mono" style={{ fontSize: 12, color: 'var(--aci)' }}>{ie.code}</div><div style={{ fontSize: 22, fontWeight: 500, marginTop: 2 }}>Edit item</div></div>
+        <button className="icon-btn" title="Close" style={{ width: 36, height: 36 }} onClick={() => set({ sheet: null, itemEdit: null })}><i className="ph ph-x" /></button>
+      </div>
+      <form style={{ display: 'flex', flexDirection: 'column', gap: 14 }} onSubmit={e => { e.preventDefault(); saveItem(); }}>
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}><span className="lbl">Item name</span>
+          <input className="input" value={ie.name} onChange={e => setIe({ name: e.target.value, err: '' })} placeholder="e.g. Mic 6" /></label>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}><span className="lbl">Category</span>
+          <div className="chips">{CATS.map(c => <Chip key={c} on={c === ie.cat} onClick={(e) => { e.preventDefault(); setIe({ cat: c }); }}>{c}</Chip>)}</div></div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}><span className="lbl">Where it lives (home)</span>
+          <div className="chips">{[...new Set([...data.locs, ...(ie.home ? [ie.home] : [])])].map(c => <Chip key={c} on={c === ie.home} onClick={(e) => { e.preventDefault(); setIe({ home: c }); }}>{c}</Chip>)}</div></div>
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}><span className="lbl">Barcode</span>
+          <input className="input mono" value={ie.newCode} onChange={e => setIe({ newCode: e.target.value, err: '' })} autoCapitalize="characters" autoCorrect="off" /></label>
+        {codeChanged && <div style={{ display: 'flex', gap: 8, fontSize: 13, color: 'var(--aci)', lineHeight: 1.45 }}><i className="ph ph-warning" style={{ marginTop: 2 }} /><span>Changing the barcode means the old label won’t scan anymore. Print a new label after saving. History moves to the new code.</span></div>}
+        {ie.err && <div className="err"><i className="ph ph-warning-circle" />{ie.err}</div>}
+        <button className="btn-p" type="submit"><i className="ph ph-check" />Save changes</button>
+      </form>
+      {ie.confirm ? (
+        <div style={{ padding: 14, borderRadius: 'var(--radius-lg)', background: 'var(--bg)', boxShadow: '0 0 0 1px var(--aci)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ fontSize: 14, lineHeight: 1.45 }}>Delete <b style={{ fontWeight: 600 }}>{ie.name || ie.code}</b>?{cur && cur.status === 'out' ? ` It’s still checked out to ${cur.holder}.` : ''} Its tag will stop working. This can’t be undone. The history log keeps a record.</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <button className="btn-p" style={{ height: 46, fontSize: 14 }} onClick={delItem}><i className="ph ph-trash" />Delete item</button>
+            <button className="btn-s" style={{ height: 46, fontSize: 14 }} onClick={() => setIe({ confirm: false })}>Cancel</button>
+          </div>
+        </div>
+      ) : (
+        <button className="btn-s" style={{ color: 'var(--aci)' }} onClick={() => setIe({ confirm: true })}><i className="ph ph-trash" />Delete item</button>
+      )}
     </>);
   } else if (ui.sheet === 'editPerson' && ui.edit) {
     const ed = ui.edit, crew = ed.kind === 'crew';
