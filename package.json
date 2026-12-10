@@ -1,0 +1,29 @@
+{
+  "name": "aths-stage-crew",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ATHS Stage Crew inventory — barcode check-in/out PWA",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "start": "node server/index.js"
+  },
+  "dependencies": {
+    "@fontsource/inter": "^5.3.1",
+    "@fontsource/jetbrains-mono": "^5.3.1",
+    "@phosphor-icons/web": "^2.1.1",
+    "@vitejs/plugin-react": "^4.7.0",
+    "@zxing/browser": "^0.1.5",
+    "@zxing/library": "^0.21.3",
+    "compression": "^1.8.2",
+    "express": "^4.22.3",
+    "pg": "^8.23.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "vite": "^5.4.21"
+  }
+}
