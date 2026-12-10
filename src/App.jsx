@@ -105,7 +105,7 @@ export default function App() {
     batchTo: '', batch: [], personDraft: '', pendingCode: null,
     invQuery: '', invFilter: 'all', detail: null, notesDraft: null,
     newName: '', newCat: 'Audio', newLoc: '', newMode: 'gen', newCode: '', newErr: '', created: null, labelSize: '50x30',
-    adminTab: 'items', adminFilter: 'all', newLocName: '', logQuery: '', logPerson: '', grantId: '',
+    adminTab: 'items', adminFilter: 'all', newLocName: '', locErr: '', placeQuery: '', placeEdit: null, logQuery: '', logPerson: '', grantId: '',
     crewQuery: '', newCrewName: '', newCrewId: '', newCrewAdmin: false, crewErr: '', actorQuery: '', newActorName: '', actorErr: '', edit: null, itemEdit: null,
     toast: null,
   });
@@ -588,16 +588,11 @@ export default function App() {
     const aq = ui.actorQuery.trim().toLowerCase();
     const actorList = (data.roster || []).filter(n => !crewNames.has(n.toLowerCase())).filter(n => !aq || n.toLowerCase().includes(aq)).sort((a, b) => a.localeCompare(b));
     const holdingOf = (n) => items.filter(i => i.status === 'out' && i.holder === n).length;
-    const addLoc = async () => {
-      const n = ui.newLocName.trim();
-      if (!n || data.locs.some(l => l.toLowerCase() === n.toLowerCase())) return;
-      if (await run('/locations', { method: 'POST', body: { name: n } })) set({ newLocName: '' });
-    };
     body = (
       <div className="scroll" style={{ display: 'flex', flexDirection: 'column' }}>
         <div className="sticky-h" style={{ paddingLeft: PX, paddingRight: PX, paddingTop: desk ? 28 : 14 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}><h1 className="h">Admin</h1><i className="ph ph-shield-check" style={{ fontSize: 22, color: 'var(--aci)' }} /></div>
-          <Seg value={ui.adminTab} onPick={k => set({ adminTab: k })} opts={[{ key: 'items', label: 'Last out' }, { key: 'log', label: 'Log' }, { key: 'locs', label: 'Places' }, { key: 'crew', label: 'Crew' }, { key: 'actors', label: 'Actors' }]} />
+          <Seg value={ui.adminTab} onPick={k => set({ adminTab: k })} opts={[{ key: 'items', label: 'Last out' }, { key: 'log', label: 'Log' }, { key: 'crew', label: 'Crew' }, { key: 'actors', label: 'Actors' }]} />
         </div>
         <div style={{ padding: `4px ${PX} 20px`, display: 'flex', flexDirection: 'column', gap: 12 }}>
           {ui.adminTab === 'items' && (<>
@@ -630,24 +625,6 @@ export default function App() {
               {logList.map(e => <LogRow key={e.id} e={e} items={items} />)}
               {!logList.length && <div style={{ padding: 14, color: 'var(--mut)', fontSize: 14 }}>{lp ? 'No activity for that name.' : 'No activity yet.'}</div>}
             </div>
-          </>)}
-          {ui.adminTab === 'locs' && (<>
-            <div style={{ fontSize: 13, color: 'var(--mut)', lineHeight: 1.45, padding: '0 4px' }}>Places crew can pick when checking gear in. They can also type a new one.</div>
-            <div className="card">
-              {data.locs.map(l => {
-                const n = items.filter(i => i.status === 'in' && i.loc === l).length;
-                return (
-                  <div key={l} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '8px 8px 8px 14px', borderTop: '1px solid var(--hr)', marginTop: -1 }}>
-                    <i className="ph ph-map-pin" style={{ color: 'var(--fnt)' }} /><div style={{ flex: 1, fontSize: 15, fontWeight: 500 }}>{l}</div><div style={{ fontSize: 12, color: 'var(--fnt)' }}>{n === 1 ? '1 item' : `${n} items`}</div>
-                    <button title="Remove" onClick={() => run(`/locations/${encodeURIComponent(l)}`, { method: 'DELETE' })} style={{ width: 34, height: 34, border: 0, borderRadius: 999, background: 'transparent', color: 'var(--fnt)', fontSize: 15 }}><i className="ph ph-x" /></button>
-                  </div>
-                );
-              })}
-            </div>
-            <form style={{ display: 'flex', gap: 8 }} onSubmit={e => { e.preventDefault(); addLoc(); }}>
-              <input className="input" style={{ height: 48, flex: 1 }} value={ui.newLocName} onChange={e => set({ newLocName: e.target.value })} placeholder="Add a location" />
-              <button className="btn-p" type="submit" style={{ height: 48, fontSize: 14 }}>Add</button>
-            </form>
           </>)}
           {ui.adminTab === 'crew' && (<>
             <div style={{ fontSize: 13, color: 'var(--mut)', lineHeight: 1.45, padding: '0 4px' }}>Crew sign in with their name and ID. Admins can create tags, print labels and see this panel. Everyone can check gear in and out.</div>
@@ -711,12 +688,57 @@ export default function App() {
       </div>
     );
   }
+  if (scr === 'places' && admin) {
+    const pq = ui.placeQuery.trim().toLowerCase();
+    const extra = [...new Set(items.flatMap(i => [i.status === 'in' ? i.loc : null, i.home]).filter(l => l && !data.locs.includes(l)))];
+    const placeList = [...data.locs, ...extra].filter(l => !pq || l.toLowerCase().includes(pq));
+    const addLoc = async () => {
+      const n = ui.newLocName.trim().replace(/\s+/g, ' ');
+      if (!n) return set({ locErr: 'Enter a name for the place.' });
+      try { setData(await api('/locations', { method: 'POST', body: { name: n } })); set({ newLocName: '', locErr: '' }); toast(`Added ${n}`); }
+      catch (e) { set({ locErr: e.message }); }
+    };
+    body = (
+      <div className="scroll" style={{ display: 'flex', flexDirection: 'column' }}>
+        <div className="sticky-h" style={{ paddingLeft: PX, paddingRight: PX, paddingTop: desk ? 28 : 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}><h1 className="h">Places</h1><span style={{ fontSize: 13, color: 'var(--mut)' }}>{data.locs.length} places</span></div>
+          <div style={{ position: 'relative' }}><i className="ph ph-magnifying-glass" style={{ position: 'absolute', left: 16, top: 15, color: 'var(--fnt)', fontSize: 17 }} />
+            <input className="input" type="search" style={{ height: 48, paddingLeft: 42, borderRadius: 999 }} value={ui.placeQuery} onChange={e => set({ placeQuery: e.target.value })} placeholder="Search places" /></div>
+        </div>
+        <div style={{ padding: `4px ${PX} 20px`, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ fontSize: 13, color: 'var(--mut)', lineHeight: 1.45, padding: '0 4px' }}>Where gear lives and gets checked in to. Crew pick from this list, and can type a new place, which gets added here.</div>
+          <div className={desk ? 'place-grid' : 'card'}>
+            {placeList.map(l => {
+              const here = items.filter(i => i.status === 'in' && i.loc === l).length, home = items.filter(i => i.home === l).length;
+              const open = () => set({ sheet: 'editPlace', placeEdit: { key: l, name: l, moveTo: '', confirm: false, err: '' } });
+              return (
+                <button key={l} className={desk ? 'place-card' : 'row-btn'} onClick={open}>
+                  <span style={{ width: 36, height: 36, flex: 'none', borderRadius: 999, background: here ? 'var(--act)' : 'var(--bg)', boxShadow: '0 0 0 1px var(--hr)', color: here ? 'var(--aci)' : 'var(--fnt)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 17 }}><i className={here ? 'ph-fill ph-map-pin' : 'ph ph-map-pin'} /></span>
+                  <div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 15, fontWeight: 500 }}>{l}{!data.locs.includes(l) ? ' · not on list' : ''}</div><div style={{ fontSize: 12, color: 'var(--fnt)', marginTop: 2 }}>{here === 1 ? '1 item here' : `${here} items here`}{home ? ` · home for ${home}` : ''}</div></div>
+                  <i className="ph ph-pencil-simple" style={{ color: 'var(--fnt)' }} />
+                </button>
+              );
+            })}
+            {!placeList.length && <div style={{ padding: 14, color: 'var(--mut)', fontSize: 14 }}>{pq ? 'No places match that.' : 'No places yet.'}</div>}
+          </div>
+          <form className="card" style={{ padding: 14, gap: 10 }} onSubmit={e => { e.preventDefault(); addLoc(); }}>
+            <div style={{ fontSize: 14, fontWeight: 500 }}>Add a place</div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input className="input" style={{ height: 46, flex: 1 }} value={ui.newLocName} onChange={e => set({ newLocName: e.target.value, locErr: '' })} placeholder="e.g. Stage right wing" />
+              <button className="btn-p" type="submit" style={{ height: 46, fontSize: 14 }}><i className="ph ph-plus" />Add</button>
+            </div>
+            {ui.locErr && <div className="err"><i className="ph ph-warning-circle" />{ui.locErr}</div>}
+          </form>
+        </div>
+      </div>
+    );
+  }
   if (!body) body = <div className="scroll" />;
 
   // ---------------- tab bar
   const T = (key, icon, label) => ({ key, icon, label });
   const tabDefs = admin
-    ? [T('home', 'house', 'Home'), T('inventory', 'package', 'Items'), T('scan', 'barcode', 'Scan'), T('new', 'tag', 'New tag'), T('admin', 'shield-check', 'Admin')]
+    ? [T('home', 'house', 'Home'), T('inventory', 'package', 'Items'), T('scan', 'barcode', 'Scan'), T('new', 'tag', 'New tag'), T('places', 'map-pin', 'Places'), T('admin', 'shield-check', 'Admin')]
     : [T('home', 'house', 'Home'), T('scan', 'barcode', 'Scan'), T('inventory', 'package', 'Items')];
 
   // ---------------- sheet
@@ -733,6 +755,64 @@ export default function App() {
       <div className="chips">{people.filter(n => !pq || n.toLowerCase().includes(pq)).slice(0, 10).map(n => <Chip key={n} on={n === ui.personDraft} onClick={() => set({ personDraft: n })}>{n}</Chip>)}</div>
       {pq.length > 1 && !people.some(p => p.toLowerCase() === pq) && <div style={{ fontSize: 12, color: 'var(--mut)' }}>New name — they’ll be added to the roster.</div>}
       <button className="btn-p" disabled={pq.length < 2} onClick={startBatch}><i className="ph ph-barcode" />Start scanning</button>
+    </>);
+  } else if (ui.sheet === 'editPlace' && ui.placeEdit) {
+    const pe = ui.placeEdit;
+    const setPe = (p) => set(s => ({ placeEdit: { ...s.placeEdit, ...p } }));
+    const hereItems = items.filter(i => i.status === 'in' && i.loc === pe.key).sort(byName);
+    const homeOnly = items.filter(i => i.home === pe.key && !(i.status === 'in' && i.loc === pe.key)).sort(byName);
+    const affected = hereItems.length + homeOnly.length;
+    const others = data.locs.filter(l => l !== pe.key);
+    const savePlace = async () => {
+      const to = pe.name.trim().replace(/\s+/g, ' ');
+      if (!to) return setPe({ err: 'Enter a name for the place.' });
+      if (to === pe.key) return set({ sheet: null, placeEdit: null });
+      try { setData(await api('/locations', { method: 'PATCH', body: { from: pe.key, to } })); set(s => ({ sheet: null, placeEdit: null, lastInLoc: s.lastInLoc === pe.key ? to : s.lastInLoc, newLoc: s.newLoc === pe.key ? to : s.newLoc })); toast(`Renamed to ${to}`); }
+      catch (e) { setPe({ err: e.message }); }
+    };
+    const delPlace = async () => {
+      if (affected && !pe.moveTo) return setPe({ err: 'Pick where its items should go.' });
+      try { setData(await api(`/locations/${encodeURIComponent(pe.key)}${pe.moveTo ? `?moveTo=${encodeURIComponent(pe.moveTo)}` : ''}`, { method: 'DELETE' })); set(s => ({ sheet: null, placeEdit: null, lastInLoc: s.lastInLoc === pe.key ? '' : s.lastInLoc, newLoc: s.newLoc === pe.key ? '' : s.newLoc })); toast(`Deleted ${pe.key}${affected ? ` · items moved to ${pe.moveTo}` : ''}`); }
+      catch (e) { setPe({ err: e.message }); }
+    };
+    sheet = (<>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+        <div><div style={{ fontSize: 12, color: 'var(--aci)' }}>Place</div><div style={{ fontSize: 22, fontWeight: 500, marginTop: 2 }}>{pe.key}</div></div>
+        <button className="icon-btn" title="Close" style={{ width: 36, height: 36 }} onClick={() => set({ sheet: null, placeEdit: null })}><i className="ph ph-x" /></button>
+      </div>
+      <form style={{ display: 'flex', flexDirection: 'column', gap: 10 }} onSubmit={e => { e.preventDefault(); savePlace(); }}>
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}><span className="lbl">Name</span>
+          <input className="input" value={pe.name} onChange={e => setPe({ name: e.target.value, err: '' })} placeholder="Place name" autoComplete="off" /></label>
+        <div style={{ fontSize: 12, color: 'var(--mut)', lineHeight: 1.45 }}>Renaming updates every item here, every item whose home it is, and the history log.</div>
+        <button className="btn-p" type="submit"><i className="ph ph-check" />Save name</button>
+      </form>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <span className="lbl" style={{ padding: '0 4px' }}>Here now · {hereItems.length}</span>
+        <div className="card" style={{ maxHeight: 220, overflow: 'auto' }}>
+          {hereItems.map(i => (
+            <button key={i.code} className="row-btn" style={{ padding: '10px 14px' }} onClick={() => openDetail(i.code)}>
+              <div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 14, fontWeight: 500 }}>{i.name}</div><div className="mono" style={{ fontSize: 11, color: 'var(--fnt)', marginTop: 2 }}>{i.code} · {i.cat}</div></div>
+              <i className="ph ph-caret-right" style={{ color: 'var(--fnt)' }} />
+            </button>
+          ))}
+          {!hereItems.length && <div style={{ padding: '10px 14px', fontSize: 13, color: 'var(--mut)' }}>Nothing here right now.</div>}
+        </div>
+        {homeOnly.length > 0 && <div style={{ fontSize: 12, color: 'var(--fnt)', padding: '0 4px' }}>Also home for {homeOnly.length} item{homeOnly.length > 1 ? 's' : ''} that {homeOnly.length > 1 ? 'are' : 'is'} somewhere else right now.</div>}
+      </div>
+      {pe.confirm ? (
+        <div style={{ padding: 14, borderRadius: 'var(--radius-lg)', background: 'var(--bg)', boxShadow: '0 0 0 1px var(--aci)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div style={{ fontSize: 14, lineHeight: 1.45 }}>Delete <b style={{ fontWeight: 600 }}>{pe.key}</b>?{affected ? ` Move its ${affected} item${affected > 1 ? 's' : ''} to:` : ' Nothing is stored here.'}</div>
+          {affected > 0 && <div className="chips">{others.map(l => <Chip key={l} sm on={pe.moveTo === l} onClick={() => setPe({ moveTo: l, err: '' })}><i className="ph ph-map-pin" />{l}</Chip>)}</div>}
+          {affected > 0 && !others.length && <div style={{ fontSize: 13, color: 'var(--aci)' }}>Add another place first so these items have somewhere to go.</div>}
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+            <button className="btn-p" style={{ height: 46, fontSize: 14 }} disabled={affected > 0 && !pe.moveTo} onClick={delPlace}><i className="ph ph-trash" />Delete place</button>
+            <button className="btn-s" style={{ height: 46, fontSize: 14 }} onClick={() => setPe({ confirm: false, moveTo: '', err: '' })}>Cancel</button>
+          </div>
+        </div>
+      ) : (
+        <button className="btn-s" style={{ color: 'var(--aci)' }} onClick={() => setPe({ confirm: true, err: '' })}><i className="ph ph-trash" />Delete place</button>
+      )}
+      {pe.err && <div className="err"><i className="ph ph-warning-circle" />{pe.err}</div>}
     </>);
   } else if (ui.sheet === 'editItem' && ui.itemEdit) {
     const ie = ui.itemEdit, cur = items.find(i => i.code === ie.code);
@@ -925,7 +1005,7 @@ export default function App() {
           return (
             <button key={t.key} className="tab" style={{ color: isScan ? 'var(--aci)' : on ? 'var(--ink)' : 'var(--fnt)' }}
               onClick={isScan ? () => openScan(ui.batchTo ? 'out' : 'any') : () => go(t.key)}>
-              <span style={{ width: isScan ? 60 : 52, background: isScan ? 'var(--act)' : on ? 'var(--sf)' : 'transparent', boxShadow: isScan ? '0 0 0 1px var(--ac), 0 0 16px color-mix(in srgb, var(--ac) 40%, transparent)' : on ? '0 0 0 1px var(--hr)' : 'none' }}>
+              <span style={{ width: isScan ? (tabDefs.length > 5 ? 52 : 60) : (tabDefs.length > 5 ? 44 : 52), background: isScan ? 'var(--act)' : on ? 'var(--sf)' : 'transparent', boxShadow: isScan ? '0 0 0 1px var(--ac), 0 0 16px color-mix(in srgb, var(--ac) 40%, transparent)' : on ? '0 0 0 1px var(--hr)' : 'none' }}>
                 <i className={`${on ? 'ph-fill' : 'ph'} ph-${t.icon}`} /></span>{t.label}
             </button>
           );

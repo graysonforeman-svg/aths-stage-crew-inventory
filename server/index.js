@@ -315,11 +315,43 @@ app.post('/api/items', auth, adminOnly, wrap(async (req, res) => {
 
 app.post('/api/locations', auth, adminOnly, wrap(async (req, res) => {
   const n = clean(req.body.name, 60);
-  if (n) await pool.query(`INSERT INTO locations(name) SELECT $1::text WHERE NOT EXISTS (SELECT 1 FROM locations WHERE lower(name)=lower($1::text))`, [n]);
+  if (!n) bad('Enter a name for the place.');
+  const ex = await pool.query(`SELECT name FROM locations WHERE lower(name)=lower($1)`, [n]);
+  if (ex.rowCount) bad(`${ex.rows[0].name} is already a place.`);
+  await pool.query(`INSERT INTO locations(name) VALUES($1)`, [n]);
   await sendState(req, res);
 }));
+
+// Rename a place everywhere it's used (current location, home, and history).
+app.patch('/api/locations', auth, adminOnly, wrap(async (req, res) => {
+  const from = clean(req.body.from, 60), to = clean(req.body.to, 60);
+  if (!to) bad('Enter a name for the place.');
+  await tx(async (c) => {
+    const dup = await c.query(`SELECT name FROM locations WHERE lower(name)=lower($1) AND name<>$2`, [to, from]);
+    if (dup.rowCount) bad(`${dup.rows[0].name} is already a place.`);
+    const r = await c.query(`UPDATE locations SET name=$2 WHERE name=$1`, [from, to]);
+    if (!r.rowCount) await c.query(`INSERT INTO locations(name) VALUES($1) ON CONFLICT DO NOTHING`, [to]);
+    await c.query(`UPDATE items SET loc=$2 WHERE loc=$1`, [from, to]);
+    await c.query(`UPDATE items SET home=$2 WHERE home=$1`, [from, to]);
+    await c.query(`UPDATE log SET loc=$2 WHERE loc=$1`, [from, to]);
+  });
+  await sendState(req, res);
+}));
+
+// Delete a place. Items there (or whose home it is) move to ?moveTo=.
 app.delete('/api/locations/:name', auth, adminOnly, wrap(async (req, res) => {
-  await pool.query(`DELETE FROM locations WHERE name=$1`, [req.params.name]);
+  const name = String(req.params.name), moveTo = clean(req.query.moveTo, 60);
+  await tx(async (c) => {
+    const used = await c.query(`SELECT count(*)::int n FROM items WHERE (status='in' AND loc=$1) OR home=$1`, [name]);
+    if (used.rows[0].n) {
+      if (!moveTo || moveTo === name) bad('Pick where its items should go.');
+      const ok = await c.query(`SELECT 1 FROM locations WHERE name=$1`, [moveTo]);
+      if (!ok.rowCount) bad(`${moveTo} isn’t a place.`);
+      await c.query(`UPDATE items SET loc=$2 WHERE loc=$1`, [name, moveTo]);
+      await c.query(`UPDATE items SET home=$2 WHERE home=$1`, [name, moveTo]);
+    }
+    await c.query(`DELETE FROM locations WHERE name=$1`, [name]);
+  });
   await sendState(req, res);
 }));
 
