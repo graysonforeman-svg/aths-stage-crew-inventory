@@ -18,6 +18,8 @@ export default function Scanner({ paused, onScan, hint, children }) {
   const last = useRef({ code: '', t: 0 });
   const [status, setStatus] = useState('starting');
   const [attempt, setAttempt] = useState(0);
+  // When a sheet closes, restart the repeat window so a tag still in view doesn't pop it right back open.
+  if (pausedRef.current && !paused) last.current = { ...last.current, t: Date.now() };
   pausedRef.current = paused;
 
   useEffect(() => {
@@ -26,7 +28,7 @@ export default function Scanner({ paused, onScan, hint, children }) {
       const code = String(raw || '').trim();
       if (!code || pausedRef.current) return;
       const now = Date.now();
-      if (code === last.current.code && now - last.current.t < 2500) return;
+      if (code === last.current.code && now - last.current.t < 5000) return;
       last.current = { code, t: now };
       onScan(code);
     };

@@ -59,3 +59,20 @@ export async function saveLabel(item, sizeKey) {
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   return 'downloaded';
 }
+
+// Desktop: print straight to an installed label printer (e.g. Nelko PM220 driver) at the exact label size.
+export async function printLabels(list, sizeKey) {
+  const [mw, mh] = SIZES[sizeKey] || SIZES['50x30'];
+  const urls = await Promise.all(list.map(async it => URL.createObjectURL(await renderLabel(it, sizeKey))));
+  const f = document.createElement('iframe');
+  f.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0';
+  document.body.appendChild(f);
+  const doc = f.contentDocument;
+  doc.open();
+  doc.write(`<!doctype html><html><head><style>@page{size:${mw}mm ${mh}mm;margin:0}html,body{margin:0;padding:0}img{display:block;width:${mw}mm;height:${mh}mm;page-break-after:always;image-rendering:pixelated}img:last-child{page-break-after:auto}</style></head><body>${urls.map(u => `<img src="${u}">`).join('')}</body></html>`);
+  doc.close();
+  await Promise.all([...doc.images].map(im => im.complete ? 0 : new Promise(r => { im.onload = im.onerror = r; })));
+  f.contentWindow.focus();
+  f.contentWindow.print();
+  setTimeout(() => { f.remove(); urls.forEach(u => URL.revokeObjectURL(u)); }, 60000);
+}

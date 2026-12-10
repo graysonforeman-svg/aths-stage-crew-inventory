@@ -1,7 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, getToken, setToken } from './api.js';
-import { bars, SIZES, saveLabel } from './label.js';
+import { bars, SIZES, saveLabel, printLabels } from './label.js';
 import Scanner from './Scanner.jsx';
+
+const DESK_Q = '(min-width: 900px)';
+function useDesk() {
+  const [d, setD] = useState(() => window.matchMedia(DESK_Q).matches);
+  useEffect(() => { const m = window.matchMedia(DESK_Q), f = () => setD(m.matches); m.addEventListener('change', f); return () => m.removeEventListener('change', f); }, []);
+  return d;
+}
 
 const CATS = ['Audio', 'Comms', 'Lighting', 'Props', 'Costumes', 'Effects', 'Tools', 'Supplies'];
 const COND = { good: 'Good', repair: 'Needs repair', missing: 'Missing parts' };
@@ -85,6 +92,8 @@ function LabelPreview({ name, code, size }) {
 // ======================================================================
 export default function App() {
   const [data, setData] = useState(null);
+  const desk = useDesk();
+  const deskRef = useRef(desk); deskRef.current = desk;
   const [booting, setBooting] = useState(!!getToken());
   const [theme, setTheme] = useState(() => { try { return localStorage.getItem(THEME_KEY) || 'dark'; } catch { return 'dark'; } });
   const [ui, setUiRaw] = useState({
@@ -123,6 +132,25 @@ export default function App() {
     return () => { clearInterval(iv); document.removeEventListener('visibilitychange', vis); };
   }, [refresh]);
 
+  // USB / Bluetooth barcode scanners type the code fast and press Enter. Catch that anywhere outside a text field.
+  const wedgeScan = useRef(null);
+  useEffect(() => {
+    let buf = '', lastT = 0;
+    const onKey = (e) => {
+      if (e.key === 'Escape') { const s = uiRef.current; if (s.sheet) set({ sheet: null, pendingCode: null }); else if (s.detail && deskRef.current) set({ detail: null, notesDraft: null }); return; }
+      const el = document.activeElement;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const now = performance.now();
+      if (now - lastT > 80) buf = '';
+      lastT = now;
+      if (e.key === 'Enter') { if (buf.length >= 3 && wedgeScan.current) { e.preventDefault(); wedgeScan.current(buf); } buf = ''; return; }
+      if (e.key.length === 1) buf += e.key;
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
   const items = data ? data.items : [];
   const admin = !!(data && data.me.admin);
   const me = data ? data.me : null;
@@ -130,10 +158,14 @@ export default function App() {
   const people = useMemo(() => data ? [...new Set([...data.people, ...items.map(i => i.lastTo).filter(Boolean)])].sort() : [], [data, items]);
 
   // ---------- navigation
-  const go = (screen) => set(s => ({ screen, sheet: null, created: screen === 'new' ? null : s.created }));
-  const openScan = (mode) => set(s => ({ screen: 'scan', mode, manual: '', sheet: mode === 'out' && !s.batchTo ? 'person' : null, personDraft: '' }));
+  const go = (screen) => set(s => ({ screen, sheet: null, detail: deskRef.current ? null : s.detail, created: screen === 'new' ? null : s.created }));
+  const openScan = (mode) => set(s => ({ screen: 'scan', detail: deskRef.current ? null : s.detail, mode, manual: '', sheet: mode === 'out' && !s.batchTo ? 'person' : null, personDraft: '' }));
   const setMode = (mode) => set(s => ({ mode, sheet: mode === 'out' && !s.batchTo ? 'person' : null, personDraft: '' }));
-  const openDetail = (code) => set(s => ({ detail: code, notesDraft: null, prev: s.screen === 'detail' ? s.prev : s.screen, screen: 'detail', sheet: null }));
+  // Phone: detail is its own screen. Desktop: it opens as a side panel over the current screen.
+  const openDetail = (code) => set(s => deskRef.current
+    ? { detail: code, notesDraft: null, sheet: null, screen: s.screen === 'detail' ? (s.prev || 'inventory') : s.screen }
+    : { detail: code, notesDraft: null, prev: s.screen === 'detail' ? s.prev : s.screen, screen: 'detail', sheet: null });
+  const closeDetail = () => set({ detail: null, notesDraft: null });
   const openItemSheet = (code, action) => {
     const it = find(code);
     set(s => ({ sheet: 'item', scanned: code, action, outTo: '', inLoc: s.lastInLoc || (it && (it.home || it.loc)) || '', inCustom: '', inCond: (it && it.cond) || 'good', inNote: (it && it.cond !== 'good' && it.notes) || '' }));
@@ -167,6 +199,13 @@ export default function App() {
     if (s.sheet === 'scancode') { set({ newCode: code.toUpperCase(), sheet: null }); if (navigator.vibrate) try { navigator.vibrate(40); } catch {} return; }
     doScan(code);
   };
+  wedgeScan.current = dataRef.current ? (code) => {
+    const s = uiRef.current;
+    if (s.sheet === 'scancode' || s.sheet === 'item' || s.sheet === 'person') { if (s.sheet === 'scancode') onCameraScan(code); return; }
+    if (s.screen === 'new' && s.newMode === 'existing') { set({ newCode: code.toUpperCase() }); return; }
+    if (s.screen !== 'scan' && !s.batchTo && s.mode !== 'any') { uiRef.current = { ...s, mode: 'any' }; set({ mode: 'any' }); }
+    doScan(code);
+  } : null;
   const startBatch = () => {
     const name = ui.personDraft.trim().replace(/\s+/g, ' ');
     if (name.length < 2) return;
@@ -229,6 +268,7 @@ export default function App() {
     const how = await saveLabel(it, ui.labelSize);
     if (how === 'downloaded') toast(`Saved ${it.code} label (${ui.labelSize.replace('x', ' × ')} mm)`);
   };
+  const doPrint = async (list) => { if (!list.length) return toast('No items to print'); await printLabels(list, ui.labelSize); };
   const copyCode = async (code) => { try { await navigator.clipboard.writeText(code); } catch {} toast(`Copied ${code}`); };
 
   // ================================================================ RENDER
@@ -238,8 +278,8 @@ export default function App() {
 
   if (!data) {
     return (
-      <div data-app="1" data-theme={theme} className="page"><div className="phone">
-        <div className="scroll" style={{ display: 'flex', flexDirection: 'column', padding: 16, gap: 16, background: 'radial-gradient(130% 55% at 0% 0%, var(--glow) 0%, transparent 70%)' }}>
+      <div data-app="1" data-theme={theme} className="page"><div className={`phone${desk ? ' desk' : ''}`}>
+        <div className="scroll" style={{ display: 'flex', flexDirection: 'column', padding: desk ? '6vh max(16px, calc(50% - 220px)) 32px' : 16, gap: 16, background: desk ? 'radial-gradient(60% 55% at 0% 0%, var(--glow) 0%, transparent 70%)' : 'radial-gradient(130% 55% at 0% 0%, var(--glow) 0%, transparent 70%)' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}><div style={{ width: 40, height: 40, borderRadius: 12, boxShadow: '0 0 0 1px var(--ac)', color: 'var(--aci)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 22 }}><i className="ph ph-barcode" /></div><span style={{ fontSize: 13, fontWeight: 500, color: 'var(--mut)' }}>ATHS Stage Crew</span></div>
             {themeBtn}
@@ -264,7 +304,8 @@ export default function App() {
     );
   }
 
-  const scr = ui.screen;
+  const scr = desk && ui.screen === 'detail' ? (ui.prev || 'inventory') : ui.screen;
+  const PX = desk ? 'max(32px, calc((100% - 1120px) / 2))' : '16px';
   const outs = items.filter(i => i.status === 'out').sort((a, b) => b.lastAt - a.lastAt);
   const inBatch = ui.mode === 'out' && !!ui.batchTo;
 
@@ -272,8 +313,9 @@ export default function App() {
   let body = null;
   if (scr === 'home') {
     body = (
-      <div className="scroll" style={{ display: 'flex', flexDirection: 'column', gap: 16, padding: '14px 16px 20px' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+      <div className="scroll" style={{ display: 'flex', flexDirection: 'column', gap: 16, padding: `${desk ? 28 : 14}px ${PX} 20px` }}>
+        {desk && <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 10 }}><div><div style={{ fontSize: 13, color: 'var(--mut)' }}>ATHS Stage Crew</div><h1 className="h" style={{ marginTop: 4 }}>Hi, {me.name.split(' ')[0]}</h1></div><span style={{ fontSize: 13, color: 'var(--mut)' }}>{items.length} tags · {data.locs.length} places</span></div>}
+        {!desk && <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <div style={{ width: 42, height: 42, flex: 'none', borderRadius: 999, background: 'var(--act)', boxShadow: '0 0 0 1px var(--ac)', color: 'var(--onac)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 500, fontSize: 14 }}>{ini(me.name)}</div>
           <div style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontSize: 12, color: 'var(--mut)' }}>ATHS Stage Crew</div>
@@ -282,7 +324,8 @@ export default function App() {
           </div>
           {themeBtn}
           <button className="icon-btn" title="Sign out" onClick={logout}><i className="ph ph-sign-out" /></button>
-        </div>
+        </div>}
+        <div className={desk ? 'home-grid' : 'contents'}><div className={desk ? 'col' : 'contents'}>
         <button onClick={() => openScan('any')} style={{ flex: 'none', textAlign: 'left', padding: 18, border: '1px solid var(--ac)', borderRadius: 22, background: 'radial-gradient(120% 100% at 100% 0%, var(--glow) 0%, var(--act) 55%, var(--sf) 100%)', color: 'var(--ink)', display: 'flex', flexDirection: 'column', gap: 18, boxShadow: '0 10px 30px -10px color-mix(in srgb,var(--ac) 45%,transparent)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}><span style={{ fontSize: 12, fontWeight: 500, color: 'var(--onac)', padding: '4px 10px', borderRadius: 999, boxShadow: '0 0 0 1px var(--ach)' }}>Camera</span><span style={{ width: 36, height: 36, borderRadius: 999, background: 'var(--bg)', color: 'var(--aci)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 18 }}><i className="ph ph-arrow-up-right" /></span></div>
           <div style={{ position: 'relative', width: '100%' }}>
@@ -302,10 +345,11 @@ export default function App() {
           <div style={{ padding: '12px 14px', borderRadius: 16, background: 'var(--act)', boxShadow: '0 0 0 1px var(--ach)' }}><div style={{ fontSize: 26, fontWeight: 500, color: 'var(--aci)', fontVariantNumeric: 'tabular-nums' }}>{outs.length}</div><div style={{ fontSize: 12, color: 'var(--onac)' }}>Checked out</div></div>
           <div style={{ padding: '12px 14px', borderRadius: 16, background: 'var(--sf)', boxShadow: '0 0 0 1px var(--hr)' }}><div style={{ fontSize: 26, fontWeight: 500, fontVariantNumeric: 'tabular-nums' }}>{items.filter(i => i.cond !== 'good').length}</div><div style={{ fontSize: 12, color: 'var(--mut)' }}>Need repair</div></div>
         </div>
+        </div><div className={desk ? 'col' : 'contents'}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 'none' }}>
           <div className="sec-title">Out right now</div>
           <div className="card">
-            {outs.slice(0, 5).map(i => (
+            {outs.slice(0, desk ? 8 : 5).map(i => (
               <button key={i.code} className="row-btn" onClick={() => openDetail(i.code)}>
                 <div className="avatar">{ini(i.holder)}</div>
                 <div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 15, fontWeight: 500 }}>{i.holder}</div><div style={{ fontSize: 13, color: 'var(--mut)', marginTop: 1 }}>{i.name}</div></div>
@@ -317,15 +361,17 @@ export default function App() {
         </div>
         {data.log.length > 0 && <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 'none' }}>
           <div className="sec-title">Recent activity</div>
-          <div className="card">{data.log.slice(0, 4).map(e => <LogRow key={e.id} e={e} items={items} />)}</div>
+          <div className="card">{data.log.slice(0, desk ? 8 : 4).map(e => <LogRow key={e.id} e={e} items={items} />)}</div>
         </div>}
+        </div></div>
       </div>
     );
   }
 
   if (scr === 'scan') {
     body = (
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, padding: '14px 16px 12px', gap: 12 }}>
+      <div className={desk ? 'scan-desk' : ''} style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, padding: desk ? `28px ${PX} 24px` : '14px 16px 12px', gap: 12 }}>
+        {desk && <h1 className="h" style={{ marginBottom: 4 }}>Scan</h1>}
         <Seg h={40} value={ui.mode} onPick={setMode} opts={[{ key: 'any', label: 'Look up', icon: 'ph ph-magnifying-glass' }, { key: 'out', label: 'Out', icon: 'ph ph-arrow-up-right' }, { key: 'in', label: 'In', icon: 'ph ph-arrow-down-left' }]} />
         {inBatch && (
           <div style={{ flex: 'none', display: 'flex', alignItems: 'center', gap: 10, padding: '10px 10px 10px 14px', borderRadius: 'var(--radius-lg)', background: 'var(--act)', boxShadow: '0 0 0 1px var(--ac)' }}>
@@ -340,8 +386,14 @@ export default function App() {
           <input className="input mono" style={{ height: 48, flex: 1 }} value={ui.manual} onChange={e => set({ manual: e.target.value })} placeholder={`Type a code, e.g. ${(data.codePrefix || 'ATSC')}-003`} autoCapitalize="characters" autoCorrect="off" />
           <button className="btn-p" type="submit" title="Look up" style={{ height: 48, width: 48, padding: 0, borderRadius: 999 }}><i className="ph ph-arrow-right" /></button>
         </form>
+        {desk && (
+          <div className="card" style={{ padding: 14, gap: 6, flexDirection: 'row', alignItems: 'flex-start' }}>
+            <i className="ph ph-keyboard" style={{ fontSize: 18, color: 'var(--aci)', marginTop: 1 }} />
+            <div style={{ fontSize: 13, color: 'var(--mut)', lineHeight: 1.45 }}>Have a USB barcode scanner? Plug it in and scan on any screen. No need to click into a box first. You can also use this computer's webcam.</div>
+          </div>
+        )}
         {inBatch && ui.batch.length > 0 && (
-          <div className="card" style={{ maxHeight: 150, overflow: 'auto' }}>
+          <div className="card" style={{ maxHeight: desk ? 'none' : 150, overflow: 'auto' }}>
             <div style={{ padding: '10px 14px 8px', fontSize: 12, fontWeight: 500, color: 'var(--mut)' }}>This batch · {ui.batch.length}</div>
             {ui.batch.map(b => (
               <div key={b.logId} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 10px 8px 14px', borderTop: '1px solid var(--hr)' }}>
@@ -373,18 +425,20 @@ export default function App() {
     }
     body = (
       <div className="scroll" style={{ display: 'flex', flexDirection: 'column' }}>
-        <div className="sticky-h">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}><h1 className="h">Inventory</h1><span style={{ fontSize: 13, color: 'var(--mut)' }}>{items.length} tags</span></div>
+        <div className="sticky-h" style={{ paddingLeft: PX, paddingRight: PX, paddingTop: desk ? 28 : 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}><h1 className="h">Inventory</h1>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}><span style={{ fontSize: 13, color: 'var(--mut)' }}>{items.length} tags</span>
+              {admin && desk && <button className="btn-s" style={{ height: 38, fontSize: 13, borderRadius: 999 }} title={`Print ${ui.labelSize.replace('x', '×')} mm labels for every item in the list below`} onClick={() => doPrint(groups.flatMap(g => g.rows))}><i className="ph ph-printer" />Print labels · {groups.reduce((a, g) => a + g.rows.length, 0)}</button>}</div></div>
           <div style={{ position: 'relative' }}><i className="ph ph-magnifying-glass" style={{ position: 'absolute', left: 16, top: 15, color: 'var(--fnt)', fontSize: 17 }} />
             <input className="input" type="search" style={{ height: 48, paddingLeft: 42, borderRadius: 999 }} value={ui.invQuery} onChange={e => set({ invQuery: e.target.value })} placeholder="Search items, people, places" /></div>
           <Seg value={ui.invFilter} onPick={k => set({ invFilter: k })} opts={[{ key: 'all', label: 'All' }, { key: 'in', label: 'In' }, { key: 'out', label: 'Out' }, { key: 'flag', label: 'Repair' }]} />
         </div>
-        <div style={{ padding: '4px 16px 20px', display: 'flex', flexDirection: 'column', gap: 16 }}>
+        <div style={{ padding: `4px ${PX} 20px`, display: 'flex', flexDirection: 'column', gap: 16 }}>
           {groups.map(g => (
             <div key={g.title} style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 'none' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '0 4px' }}><i className={g.icon} style={{ color: g.iconColor, fontSize: 15 }} /><span style={{ fontSize: 14, fontWeight: 500 }}>{g.title}</span><span style={{ fontSize: 12, color: 'var(--fnt)' }}>{g.rows.length}</span></div>
               <div className="card">{g.rows.map(i => (
-                <button key={i.code} className="row-btn" onClick={() => openDetail(i.code)}>
+                <button key={i.code} className={`row-btn${desk && ui.detail === i.code ? ' sel' : ''}`} onClick={() => openDetail(i.code)}>
                   <div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 15, fontWeight: 500 }}>{i.name}</div><div className="mono" style={{ fontSize: 11, color: 'var(--fnt)', marginTop: 3 }}>{i.code} · {i.cat}</div></div>
                   <div style={{ fontSize: 13, color: 'var(--aci)', maxWidth: '46%' }}>{i.status === 'out' ? i.holder : (i.cond !== 'good' ? COND[i.cond] : '')}</div>
                   <i className="ph ph-caret-right" style={{ color: 'var(--fnt)' }} />
@@ -402,20 +456,24 @@ export default function App() {
     <>
       <Seg small h={32} value={ui.labelSize} onPick={k => set({ labelSize: k })} opts={Object.keys(SIZES).map(k => ({ key: k, label: k.replace('x', '×') + ' mm' }))} />
       <LabelPreview name={it.name} code={it.code} size={ui.labelSize} />
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-        <button className="btn-p" style={{ height: 46, fontSize: 14 }} onClick={() => doSaveLabel(it)}><i className="ph ph-download-simple" />Save image</button>
-        <button className="btn-s" style={{ height: 46, fontSize: 14 }} onClick={() => copyCode(it.code)}><i className="ph ph-copy" />Copy code</button>
+      <div style={{ display: 'grid', gridTemplateColumns: desk ? '1fr 1fr 1fr' : '1fr 1fr', gap: 8 }}>
+        {desk && <button className="btn-p" style={{ height: 46, fontSize: 14 }} onClick={() => doPrint([it])}><i className="ph ph-printer" />Print</button>}
+        <button className={desk ? 'btn-s' : 'btn-p'} style={{ height: 46, fontSize: 14 }} onClick={() => doSaveLabel(it)}><i className="ph ph-download-simple" />{desk ? 'Download' : 'Save image'}</button>
+        <button className="btn-s" style={{ height: 46, fontSize: 14 }} onClick={() => copyCode(it.code)}><i className="ph ph-copy" />{desk ? 'Copy' : 'Copy code'}</button>
       </div>
-      <div style={{ fontSize: 12, color: 'var(--mut)', lineHeight: 1.5, padding: '0 4px' }}>{note}</div>
+      <div style={{ fontSize: 12, color: 'var(--mut)', lineHeight: 1.5, padding: '0 4px' }}>{desk ? 'Print sends the label to a printer installed on this computer. Pick the Nelko PM220 and set the paper to the label size. Or download the PNG (203 dpi) and open it in the Nelko app.' : note}</div>
     </>
   );
 
-  const di = scr === 'detail' && ui.detail ? items.find(i => i.code === ui.detail) : null;
-  if (scr === 'detail' && di) {
+  const di = (scr === 'detail' || desk) && ui.detail ? items.find(i => i.code === ui.detail) : null;
+  let detailPanel = null;
+  if (di) {
     const notesVal = ui.notesDraft ?? di.notes;
-    body = (
-      <div className="scroll" style={{ display: 'flex', flexDirection: 'column', gap: 14, padding: '10px 16px 20px' }}>
-        <button onClick={() => set({ screen: ui.prev || 'home' })} style={{ alignSelf: 'flex-start', height: 36, padding: '0 14px 0 8px', border: '1px solid var(--hr)', borderRadius: 999, background: 'transparent', color: 'var(--ink)', fontSize: 14, display: 'flex', alignItems: 'center', gap: 4 }}><i className="ph ph-caret-left" style={{ fontSize: 16 }} />{{ home: 'Home', inventory: 'Items', admin: 'Admin', scan: 'Scan', new: 'New tag' }[ui.prev] || 'Back'}</button>
+    const view = (
+      <div className="scroll" style={{ display: 'flex', flexDirection: 'column', gap: 14, padding: desk ? '16px 20px 24px' : '10px 16px 20px' }}>
+        {desk
+          ? <button className="icon-btn" title="Close" style={{ alignSelf: 'flex-end', width: 36, height: 36 }} onClick={closeDetail}><i className="ph ph-x" /></button>
+          : <button onClick={() => set({ screen: ui.prev || 'home' })} style={{ alignSelf: 'flex-start', height: 36, padding: '0 14px 0 8px', border: '1px solid var(--hr)', borderRadius: 999, background: 'transparent', color: 'var(--ink)', fontSize: 14, display: 'flex', alignItems: 'center', gap: 4 }}><i className="ph ph-caret-left" style={{ fontSize: 16 }} />{{ home: 'Home', inventory: 'Items', admin: 'Admin', scan: 'Scan', new: 'New tag' }[ui.prev] || 'Back'}</button>}
         <div style={{ padding: '0 4px', flex: 'none' }}><div className="mono" style={{ fontSize: 12, color: 'var(--mut)' }}>{di.code} · {di.cat}</div><div style={{ fontSize: 28, fontWeight: 500, letterSpacing: '-.02em', marginTop: 4, lineHeight: 1.1 }}>{di.name}</div></div>
         <StatusCard item={di} />
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -447,7 +505,9 @@ export default function App() {
         </div>
       </div>
     );
-  } else if (scr === 'detail') {
+    if (desk) detailPanel = <aside className="detail-panel" key={di.code}>{view}</aside>;
+    else body = view;
+  } else if (scr === 'detail' && !desk) {
     body = <div className="scroll" style={{ padding: 16 }}><button className="btn-s" onClick={() => go('home')}>Item not found — go home</button></div>;
   }
 
@@ -455,9 +515,10 @@ export default function App() {
     const ci = ui.created ? items.find(i => i.code === ui.created) : null;
     const previewCode = ui.newMode === 'gen' ? nextCode() : ui.newCode.trim().toUpperCase();
     body = (
-      <div className="scroll" style={{ display: 'flex', flexDirection: 'column', gap: 16, padding: '14px 16px 20px' }}>
+      <div className="scroll" style={{ display: 'flex', flexDirection: 'column', gap: 16, padding: `${desk ? 28 : 14}px ${PX} 20px` }}>
         {!ci ? (<>
           <h1 className="h">New tag</h1>
+          <div className={desk ? 'new-grid' : 'contents'}><div className={desk ? 'col' : 'contents'}>
           <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}><span className="lbl">Item name</span>
             <input className="input" value={ui.newName} onChange={e => set({ newName: e.target.value })} placeholder="e.g. Mic 6" /></label>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}><span className="lbl">Category</span>
@@ -473,10 +534,14 @@ export default function App() {
               </div>
             )}
           </div>
+          </div><div className={desk ? 'col' : 'contents'}>
+          {desk && <span className="lbl">Label preview</span>}
+          {desk && <Seg small h={32} value={ui.labelSize} onPick={k => set({ labelSize: k })} opts={Object.keys(SIZES).map(k => ({ key: k, label: k.replace('x', '×') + ' mm' }))} />}
           <LabelPreview name={ui.newName.trim() || 'Item name'} code={previewCode || '—'} size={ui.labelSize} />
           {ui.newErr && <div className="err"><i className="ph ph-warning-circle" />{ui.newErr}</div>}
           <button className="btn-p" onClick={createItem}><i className="ph ph-plus" />Create tag</button>
-        </>) : (<>
+          </div></div>
+        </>) : (<div className={desk ? 'created-desk' : 'contents'}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 4px 0' }}>
             <div style={{ width: 44, height: 44, borderRadius: 999, background: 'var(--act)', boxShadow: '0 0 0 1px var(--ac)', color: 'var(--aci)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 22 }}><i className="ph ph-check" /></div>
             <div style={{ fontSize: 24, fontWeight: 500, letterSpacing: '-.02em', marginTop: 10 }}>{ci.name} is tagged</div>
@@ -484,7 +549,7 @@ export default function App() {
           </div>
           {labelCard(ci, 'Sized for the Nelko PM220 (203 dpi). Save image opens your share sheet — pick the Nelko app to print.')}
           <button className="btn-s" onClick={() => set({ created: null, newName: '', newCode: '', newMode: 'gen' })}><i className="ph ph-plus" />Tag another item</button>
-        </>)}
+        </div>)}
       </div>
     );
   }
@@ -511,11 +576,11 @@ export default function App() {
     };
     body = (
       <div className="scroll" style={{ display: 'flex', flexDirection: 'column' }}>
-        <div className="sticky-h">
+        <div className="sticky-h" style={{ paddingLeft: PX, paddingRight: PX, paddingTop: desk ? 28 : 14 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}><h1 className="h">Admin</h1><i className="ph ph-shield-check" style={{ fontSize: 22, color: 'var(--aci)' }} /></div>
           <Seg value={ui.adminTab} onPick={k => set({ adminTab: k })} opts={[{ key: 'items', label: 'Last out' }, { key: 'log', label: 'Log' }, { key: 'locs', label: 'Places' }, { key: 'crew', label: 'Crew' }]} />
         </div>
-        <div style={{ padding: '4px 16px 20px', display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div style={{ padding: `4px ${PX} 20px`, display: 'flex', flexDirection: 'column', gap: 12 }}>
           {ui.adminTab === 'items' && (<>
             <div className="chips scrollx">{[['all', 'All items'], ['out', `Out now · ${outs.length}`], ['flag', 'Needs repair']].map(([k, l]) => <Chip sm key={k} on={ui.adminFilter === k} onClick={() => set({ adminFilter: k })}>{l}</Chip>)}</div>
             <div className="card">
@@ -670,9 +735,36 @@ export default function App() {
   }
 
   return (
-    <div data-app="1" data-theme={theme} className="page"><div className="phone">
-      {body}
-      <div className="tabbar">
+    <div data-app="1" data-theme={theme} className="page"><div className={`phone${desk ? ' desk' : ''}`}>
+      {desk && (
+        <aside className="side">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '4px 6px 18px' }}>
+            <div style={{ width: 40, height: 40, borderRadius: 12, boxShadow: '0 0 0 1px var(--ac)', color: 'var(--aci)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 22, flex: 'none' }}><i className="ph ph-barcode" /></div>
+            <div style={{ minWidth: 0 }}><div style={{ fontSize: 15, fontWeight: 500 }}>ATHS Stage Crew</div><div style={{ fontSize: 12, color: 'var(--mut)' }}>Inventory</div></div>
+          </div>
+          <nav style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {tabDefs.map(t => {
+              const on = scr === t.key, isScan = t.key === 'scan';
+              return (
+                <button key={t.key} className={`side-item${on ? ' on' : ''}${isScan ? ' scan' : ''}`}
+                  onClick={isScan ? () => openScan(ui.batchTo ? 'out' : 'any') : () => go(t.key)}>
+                  <i className={`${on ? 'ph-fill' : 'ph'} ph-${t.icon}`} />{t.label}
+                </button>
+              );
+            })}
+          </nav>
+          <div style={{ flex: 1 }} />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 6px 2px', borderTop: '1px solid var(--hr)' }}>
+            <div style={{ width: 36, height: 36, flex: 'none', borderRadius: 999, background: 'var(--act)', boxShadow: '0 0 0 1px var(--ac)', color: 'var(--onac)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 500, fontSize: 12 }}>{ini(me.name)}</div>
+            <div style={{ flex: 1, minWidth: 0 }}><div style={{ fontSize: 14, fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{me.name}</div><div style={{ fontSize: 11, color: admin ? 'var(--aci)' : 'var(--fnt)' }}>{admin ? 'Admin' : 'Crew'}</div></div>
+            {themeBtn}
+            <button className="icon-btn" title="Sign out" onClick={logout}><i className="ph ph-sign-out" /></button>
+          </div>
+        </aside>
+      )}
+      {desk ? <main className="main">{body}</main> : body}
+      {detailPanel}
+      {!desk && <div className="tabbar">
         {tabDefs.map(t => {
           const on = scr === t.key || (t.key === 'inventory' && scr === 'detail' && ui.prev === 'inventory');
           const isScan = t.key === 'scan';
@@ -684,7 +776,7 @@ export default function App() {
             </button>
           );
         })}
-      </div>
+      </div>}
       {sheet && (
         <div className="sheet-wrap">
           <div className="sheet-bg" onClick={() => set({ sheet: null, pendingCode: null })} />
