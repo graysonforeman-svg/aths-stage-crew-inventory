@@ -53,10 +53,11 @@ function LogRow({ e, items, short }) {
   else if (e.type === 'in') r = { bg: 'var(--bg)', c: 'var(--ink)', icon: 'ph ph-arrow-down-left', title: `${name} in · ${e.loc}${flag}`, short: `Checked in to ${e.loc}${e.from ? ' from ' + e.from : ''}${flag}`, sub: `by ${e.by} · ${fmt(e.t)}${e.note ? ' · “' + e.note + '”' : ''}` };
   else if (e.type === 'delete') r = { bg: 'transparent', c: 'var(--aci)', icon: 'ph ph-trash', title: `${e.note || e.code} deleted`, short: 'Item deleted', sub: `${e.code} · by ${e.by} · ${fmt(e.t)}` };
   else r = { bg: 'transparent', c: 'var(--ink)', icon: 'ph ph-tag', title: `${name} tagged · ${e.loc}`, short: `Tagged, home is ${e.loc}`, sub: `by ${e.by} · ${fmt(e.t)}` };
+  if (e.method === 'override') r.sub += ' · admin override';
   return (
     <div className="log-row">
       <div className="log-ic" style={{ background: r.bg, color: r.c }}><i className={r.icon} /></div>
-      <div style={{ minWidth: 0 }}><div style={{ fontSize: 14 }}>{short ? r.short : r.title}</div><div style={{ fontSize: 12, color: 'var(--fnt)', marginTop: 2 }}>{r.sub}</div></div>
+      <div style={{ minWidth: 0 }}><div style={{ fontSize: 14 }}>{short ? r.short : r.title}</div><div style={{ fontSize: 12, color: 'var(--fnt)', marginTop: 2 }}>{r.sub.replace(' · admin override', '')}{e.method === 'override' && <span style={{ color: 'var(--aci)', fontWeight: 500 }}> · <i className="ph ph-shield-check" /> admin override</span>}</div></div>
     </div>
   );
 }
@@ -106,7 +107,7 @@ export default function App() {
     invQuery: '', invFilter: 'all', detail: null, notesDraft: null,
     newName: '', newCat: 'Audio', newLoc: '', newMode: 'gen', newCode: '', newErr: '', created: null, labelSize: '50x30',
     adminTab: 'items', adminFilter: 'all', newLocName: '', locErr: '', placeQuery: '', placeEdit: null, logQuery: '', logPerson: '', grantId: '',
-    crewQuery: '', newCrewName: '', newCrewId: '', newCrewAdmin: false, crewErr: '', actorQuery: '', newActorName: '', actorErr: '', edit: null, itemEdit: null,
+    crewQuery: '', newCrewName: '', newCrewId: '', newCrewAdmin: false, crewErr: '', actorQuery: '', newActorName: '', actorErr: '', edit: null, itemEdit: null, verified: null, verify: null,
     toast: null,
   });
   const set = useCallback((p) => setUiRaw(s => ({ ...s, ...(typeof p === 'function' ? p(s) : p) })), []);
@@ -168,42 +169,76 @@ export default function App() {
     ? { detail: code, notesDraft: null, sheet: null, screen: s.screen === 'detail' ? (s.prev || 'inventory') : s.screen }
     : { detail: code, notesDraft: null, prev: s.screen === 'detail' ? s.prev : s.screen, screen: 'detail', sheet: null });
   const closeDetail = () => set({ detail: null, notesDraft: null });
-  const openItemSheet = (code, action) => {
+  const openItemSheet = (code, action, viaScan = false) => {
     const it = find(code);
-    set(s => ({ sheet: 'item', scanned: code, action, outTo: '', inLoc: s.lastInLoc || (it && (it.home || it.loc)) || '', inCustom: '', inCond: (it && it.cond) || 'good', inNote: (it && it.cond !== 'good' && it.notes) || '' }));
+    set(s => ({ sheet: 'item', scanned: code, action, verified: viaScan ? code : null, outTo: '', inLoc: s.lastInLoc || (it && (it.home || it.loc)) || '', inCustom: '', inCond: (it && it.cond) || 'good', inNote: (it && it.cond !== 'good' && it.notes) || '' }));
   };
 
   // ---------- scanning
-  const checkoutBatch = async (code, to, reassigned) => {
+  // ---- 2-step check: every check-out / check-in needs the item's own barcode scanned (or an admin override).
+  const sendCheckout = (code, to, method) => run('/checkout', { method: 'POST', body: { code, to, method, scanned: method === 'scan' ? code : undefined } });
+  const sendCheckin = (code, loc, cond, note, method) => run('/checkin', { method: 'POST', body: { code, loc, cond, note, method, scanned: method === 'scan' ? code : undefined } });
+  const needScan = (pending) => set({ sheet: 'verify', verify: { ...pending, err: '' } });
+  const checkoutBatch = async (code, to, reassigned, method = 'scan') => {
     const it = find(code);
-    const r = await run('/checkout', { method: 'POST', body: { code, to } });
+    const r = await sendCheckout(code, to, method);
     if (!r) return;
-    set(s => ({ batch: [{ code, name: it.name, logId: r.logId }, ...s.batch], sheet: null }));
-    toast(reassigned ? `${it.name} reassigned to ${to}` : `${it.name} → ${to}`);
+    set(s => ({ batch: [{ code, name: it.name, logId: r.logId }, ...s.batch], sheet: null, verify: null }));
+    toast(`${reassigned ? `${it.name} reassigned to ${to}` : `${it.name} → ${to}`}${method === 'override' ? ' · override' : ''}`);
   };
-  const doScan = (raw) => {
+  const runPending = async (p, method) => {
+    const it = find(p.code);
+    if (!it) return set({ sheet: null, verify: null });
+    if (p.type === 'batch') return checkoutBatch(p.code, p.to, p.reassigned, method);
+    if (p.type === 'out') {
+      if (await sendCheckout(p.code, p.to, method)) { set({ sheet: null, verify: null }); toast(`${it.name} → ${p.to}${method === 'override' ? ' · override' : ''}`); }
+      return;
+    }
+    if (await sendCheckin(p.code, p.loc, p.cond, p.note, method)) {
+      set(s => ({ sheet: null, verify: null, lastInLoc: s.mode === 'in' ? p.loc : s.lastInLoc }));
+      toast(`${it.name} → ${p.loc}${p.cond !== 'good' ? ' · flagged' : ''}${method === 'override' ? ' · override' : ''}`);
+    }
+  };
+  const handleVerifyScan = (raw) => {
+    const code = String(raw || '').trim().toUpperCase(), v = uiRef.current.verify;
+    if (!v || !code) return;
+    if (navigator.vibrate) try { navigator.vibrate(40); } catch {}
+    if (code !== v.code) {
+      const other = find(code);
+      return set({ verify: { ...v, err: `That’s ${other ? `${other.name} (${code})` : code}, not this item. Scan the ${v.code} tag.` } });
+    }
+    runPending(v, 'scan');
+  };
+  const doScan = (raw, source = 'scan') => {
     const code = String(raw || '').trim().toUpperCase();
     if (!code) return;
-    if (navigator.vibrate) try { navigator.vibrate(40); } catch {}
+    const viaScan = source === 'scan';
+    if (viaScan && navigator.vibrate) try { navigator.vibrate(40); } catch {}
     const s = uiRef.current, it = find(code);
     set({ manual: '' });
-    if (!it) return set({ sheet: 'item', scanned: code, action: null });
+    if (!it) return set({ sheet: 'item', scanned: code, action: null, verified: null });
     if (s.mode === 'out') {
-      if (!s.batchTo) return set({ sheet: 'person', pendingCode: code, personDraft: '' });
+      if (!s.batchTo) return set({ sheet: 'person', pendingCode: code, pendingViaScan: viaScan, personDraft: '' });
       if (it.status === 'out' && it.holder === s.batchTo) return toast(`${it.name} is already with ${s.batchTo}`);
-      if (it.status === 'out') return set({ sheet: 'item', scanned: code, action: 'conflict' });
-      return checkoutBatch(code, s.batchTo);
+      if (it.status === 'out') return set({ sheet: 'item', scanned: code, action: 'conflict', verified: viaScan ? code : null });
+      return viaScan ? checkoutBatch(code, s.batchTo) : needScan({ type: 'batch', code, to: s.batchTo });
     }
-    openItemSheet(code, s.mode === 'in' ? 'in' : 'lookup');
+    openItemSheet(code, s.mode === 'in' ? 'in' : 'lookup', viaScan);
   };
   const onCameraScan = (code) => {
     const s = uiRef.current;
+    if (s.sheet === 'verify') return handleVerifyScan(code);
     if (s.sheet === 'scancode') { set({ newCode: code.toUpperCase(), sheet: null }); if (navigator.vibrate) try { navigator.vibrate(40); } catch {} return; }
     doScan(code);
   };
   wedgeScan.current = dataRef.current ? (code) => {
     const s = uiRef.current;
-    if (s.sheet === 'scancode' || s.sheet === 'item' || s.sheet === 'person') { if (s.sheet === 'scancode') onCameraScan(code); return; }
+    if (s.sheet === 'verify') return handleVerifyScan(code);
+    if (s.sheet === 'item') {
+      if (code.toUpperCase() === s.scanned) { set({ verified: s.scanned }); toast('Tag scanned ✓'); }
+      return;
+    }
+    if (s.sheet === 'scancode' || s.sheet === 'person') { if (s.sheet === 'scancode') onCameraScan(code); return; }
     if (s.screen === 'new' && s.newMode === 'existing') { set({ newCode: code.toUpperCase() }); return; }
     if (s.screen !== 'scan' && !s.batchTo && s.mode !== 'any') { uiRef.current = { ...s, mode: 'any' }; set({ mode: 'any' }); }
     doScan(code);
@@ -214,7 +249,7 @@ export default function App() {
     const pending = ui.pendingCode;
     set({ batchTo: name, batch: [], sheet: null, pendingCode: null, mode: 'out', screen: 'scan' });
     uiRef.current = { ...uiRef.current, batchTo: name, mode: 'out', sheet: null };
-    if (pending) doScan(pending);
+    if (pending) doScan(pending, ui.pendingViaScan ? 'scan' : 'manual');
   };
   const finishBatch = () => {
     const n = ui.batch.length;
@@ -228,13 +263,14 @@ export default function App() {
   const confirmOut = async () => {
     const it = find(ui.scanned), to = ui.outTo.trim();
     if (!it || to.length < 2) return;
-    if (await run('/checkout', { method: 'POST', body: { code: it.code, to } })) { set({ sheet: null }); toast(`${it.name} → ${to}`); }
+    const p = { type: 'out', code: it.code, to };
+    if (ui.verified === it.code) runPending(p, 'scan'); else needScan(p);
   };
   const confirmIn = async () => {
     const it = find(ui.scanned), loc = ui.inCustom.trim() || ui.inLoc;
     if (!it || !loc) return;
-    const r = await run('/checkin', { method: 'POST', body: { code: it.code, loc, cond: ui.inCond, note: ui.inNote } });
-    if (r) { set(s => ({ sheet: null, lastInLoc: s.mode === 'in' ? loc : s.lastInLoc })); toast(`${it.name} → ${loc}${ui.inCond !== 'good' ? ' · flagged' : ''}`); }
+    const p = { type: 'in', code: it.code, loc, cond: ui.inCond, note: ui.inNote, move: it.status === 'in' };
+    if (ui.verified === it.code) runPending(p, 'scan'); else needScan(p);
   };
 
   // ---------- login
@@ -382,10 +418,10 @@ export default function App() {
             <button className="btn-p" style={{ height: 36, fontSize: 13, borderRadius: 999, padding: '0 14px' }} onClick={finishBatch}>Done</button>
           </div>
         )}
-        <Scanner paused={!!ui.sheet} onScan={onCameraScan}
-          hint={ui.mode === 'out' ? (ui.batchTo ? `Scan each item for ${ui.batchTo.split(' ')[0]}` : 'Pick a person first') : ui.mode === 'in' ? 'Scan to check in' : 'Point at a tag'} />
-        <form style={{ flex: 'none', display: 'flex', gap: 8 }} onSubmit={e => { e.preventDefault(); doScan(ui.manual); }}>
-          <input className="input mono" style={{ height: 48, flex: 1 }} value={ui.manual} onChange={e => set({ manual: e.target.value })} placeholder={`Type a code, e.g. ${(data.codePrefix || 'ATSC')}-003`} autoCapitalize="characters" autoCorrect="off" />
+        {ui.sheet === 'verify' ? <div className="camera" /> : <Scanner paused={!!ui.sheet} onScan={onCameraScan}
+          hint={ui.mode === 'out' ? (ui.batchTo ? `Scan each item for ${ui.batchTo.split(' ')[0]}` : 'Pick a person first') : ui.mode === 'in' ? 'Scan to check in' : 'Point at a tag'} />}
+        <form style={{ flex: 'none', display: 'flex', gap: 8 }} onSubmit={e => { e.preventDefault(); doScan(ui.manual, 'manual'); }}>
+          <input className="input mono" style={{ height: 48, flex: 1 }} value={ui.manual} onChange={e => set({ manual: e.target.value })} placeholder={`Type a code to look it up, e.g. ${(data.codePrefix || 'ATSC')}-003`} autoCapitalize="characters" autoCorrect="off" />
           <button className="btn-p" type="submit" title="Look up" style={{ height: 48, width: 48, padding: 0, borderRadius: 999 }}><i className="ph ph-arrow-right" /></button>
         </form>
         {desk && (
@@ -756,6 +792,24 @@ export default function App() {
       {pq.length > 1 && !people.some(p => p.toLowerCase() === pq) && <div style={{ fontSize: 12, color: 'var(--mut)' }}>New name — they’ll be added to the roster.</div>}
       <button className="btn-p" disabled={pq.length < 2} onClick={startBatch}><i className="ph ph-barcode" />Start scanning</button>
     </>);
+  } else if (ui.sheet === 'verify' && ui.verify) {
+    const v = ui.verify, vi = items.find(i => i.code === v.code);
+    const what = v.type === 'in' ? `${v.move ? 'Move' : 'Check in'} to ${v.loc}` : `${v.reassigned ? 'Reassign' : 'Check out'} to ${v.to}`;
+    const back = () => v.type === 'batch' ? set({ sheet: null, verify: null }) : set({ sheet: 'item', verify: null });
+    sheet = (<>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+        <div style={{ minWidth: 0 }}><div style={{ fontSize: 12, color: 'var(--aci)' }}>Step 2 · Scan to confirm</div><div style={{ fontSize: 22, fontWeight: 500, marginTop: 2 }}>{vi ? vi.name : v.code}</div><div style={{ fontSize: 14, color: 'var(--mut)', marginTop: 2 }}>{what}</div></div>
+        <button className="icon-btn" title="Back" style={{ width: 36, height: 36 }} onClick={back}><i className="ph ph-x" /></button>
+      </div>
+      <div style={{ height: desk ? 300 : 260, display: 'flex' }}><Scanner paused={false} onScan={onCameraScan} hint={`Scan the ${v.code} tag`} /></div>
+      {desk && <div style={{ fontSize: 12, color: 'var(--mut)', textAlign: 'center' }}>Or scan it with a USB barcode scanner.</div>}
+      {v.err && <div className="err"><i className="ph ph-warning-circle" />{v.err}</div>}
+      <div style={{ display: 'grid', gridTemplateColumns: admin ? '1fr 1fr' : '1fr', gap: 8 }}>
+        {admin && <button className="btn-s" style={{ color: 'var(--aci)', borderColor: 'var(--ach)' }} onClick={() => runPending(v, 'override')}><i className="ph ph-shield-check" />Admin override</button>}
+        <button className="btn-s" onClick={back}>{v.type === 'batch' ? 'Skip' : 'Back'}</button>
+      </div>
+      {admin && <div style={{ fontSize: 12, color: 'var(--fnt)', lineHeight: 1.45 }}>Override skips the scan. It’s marked as an admin override in the log.</div>}
+    </>);
   } else if (ui.sheet === 'editPlace' && ui.placeEdit) {
     const pe = ui.placeEdit;
     const setPe = (p) => set(s => ({ placeEdit: { ...s.placeEdit, ...p } }));
@@ -936,6 +990,9 @@ export default function App() {
         <button className="icon-btn" title="Details" onClick={() => openDetail(si.code)}><i className="ph ph-info" /></button>
       </div>
       <StatusCard item={si} />
+      {ui.action && ui.action !== 'lookup' && (ui.verified === si.code
+        ? <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, color: 'var(--aci)', padding: '0 4px' }}><i className="ph-fill ph-check-circle" />Tag scanned</div>
+        : <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, color: 'var(--mut)', padding: '0 4px' }}><i className="ph ph-barcode" />You’ll scan the tag to confirm</div>)}
       {si.cond !== 'good' && <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 13, color: 'var(--aci)', padding: '0 4px' }}><i className="ph ph-wrench" style={{ marginTop: 2 }} /><span>{COND[si.cond]}{si.notes ? ` — ${si.notes}` : ''}</span></div>}
       {ui.action === 'lookup' && (
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -946,7 +1003,7 @@ export default function App() {
       {ui.action === 'conflict' && (<>
         <div style={{ fontSize: 14, lineHeight: 1.45, padding: '0 4px' }}>Still checked out to <b style={{ fontWeight: 600 }}>{si.holder}</b>. Hand it to {ui.batchTo} instead?</div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-          <button className="btn-p" style={{ height: 50, fontSize: 15 }} onClick={() => checkoutBatch(si.code, ui.batchTo, true)}>Reassign</button>
+          <button className="btn-p" style={{ height: 50, fontSize: 15 }} onClick={() => ui.verified === si.code ? checkoutBatch(si.code, ui.batchTo, true) : needScan({ type: 'batch', code: si.code, to: ui.batchTo, reassigned: true })}>{ui.verified === si.code ? 'Reassign' : 'Scan to reassign'}</button>
           <button className="btn-s" onClick={() => set({ sheet: null })}>Skip</button>
         </div>
       </>)}
@@ -954,7 +1011,7 @@ export default function App() {
         <span className="lbl" style={{ padding: '0 4px' }}>Check out to</span>
         <form onSubmit={e => { e.preventDefault(); confirmOut(); }}><input className="input" style={{ borderColor: 'var(--color-neutral-700)' }} value={ui.outTo} onChange={e => set({ outTo: e.target.value })} placeholder="Actor or crew member’s name" autoComplete="off" /></form>
         <div className="chips">{people.filter(n => !q || n.toLowerCase().includes(q)).slice(0, 8).map(n => <Chip key={n} on={n === ui.outTo} onClick={() => set({ outTo: n })}>{n}</Chip>)}</div>
-        <button className="btn-p" disabled={ui.outTo.trim().length < 2} onClick={confirmOut}><i className="ph ph-arrow-up-right" />{ui.outTo.trim().length > 1 ? `Check out to ${ui.outTo.trim().split(' ')[0]}` : 'Check out'}</button>
+        <button className="btn-p" disabled={ui.outTo.trim().length < 2} onClick={confirmOut}><i className={ui.verified === si.code ? 'ph ph-arrow-up-right' : 'ph ph-barcode'} />{ui.verified === si.code ? '' : 'Scan to '}{ui.outTo.trim().length > 1 ? `${ui.verified === si.code ? 'Check' : 'check'} out to ${ui.outTo.trim().split(' ')[0]}` : (ui.verified === si.code ? 'Check out' : 'check out')}</button>
       </>)}
       {ui.action === 'in' && (<>
         <span className="lbl" style={{ padding: '0 4px' }}>{si.status === 'in' ? 'Move it to' : 'Where is it going?'}</span>
@@ -963,7 +1020,7 @@ export default function App() {
         <span className="lbl" style={{ padding: '0 4px' }}>Condition</span>
         <Seg h={40} value={ui.inCond} onPick={k => set({ inCond: k })} opts={Object.keys(COND).map(k => ({ key: k, label: COND[k] }))} />
         {ui.inCond !== 'good' && <input className="input" style={{ height: 46, borderColor: 'var(--ac)' }} value={ui.inNote} onChange={e => set({ inNote: e.target.value })} placeholder="What’s wrong? (e.g. cable frayed)" />}
-        <button className="btn-p" disabled={!inLoc} onClick={confirmIn}><i className="ph ph-arrow-down-left" />{inLoc ? `${inVerb} to ${inLoc}` : inVerb}</button>
+        <button className="btn-p" disabled={!inLoc} onClick={confirmIn}><i className={ui.verified === si.code ? 'ph ph-arrow-down-left' : 'ph ph-barcode'} />{ui.verified === si.code ? '' : 'Scan to '}{ui.verified === si.code ? inVerb : inVerb.toLowerCase()}{inLoc ? ` to ${inLoc}` : ''}</button>
       </>)}
     </>);
   }
@@ -1013,7 +1070,7 @@ export default function App() {
       </div>}
       {sheet && (
         <div className="sheet-wrap">
-          <div className="sheet-bg" onClick={() => set({ sheet: null, pendingCode: null })} />
+          <div className="sheet-bg" onClick={() => set({ sheet: null, pendingCode: null, verify: null })} />
           <div className="sheet"><div style={{ alignSelf: 'center', width: 40, height: 5, borderRadius: 999, background: 'var(--color-neutral-700)', flex: 'none' }} />{sheet}</div>
         </div>
       )}

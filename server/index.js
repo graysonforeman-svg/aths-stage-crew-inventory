@@ -39,6 +39,7 @@ async function migrate() {
       to_name TEXT, from_name TEXT, loc TEXT, by_name TEXT, by_id TEXT, cond TEXT, note TEXT, prev JSONB);
     CREATE INDEX IF NOT EXISTS log_t_idx ON log (t DESC);
     CREATE INDEX IF NOT EXISTS log_code_idx ON log (code);
+    ALTER TABLE log ADD COLUMN IF NOT EXISTS method TEXT;
     CREATE TABLE IF NOT EXISTS locations (name TEXT PRIMARY KEY, sort SERIAL);
     CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, seen BIGINT);
     CREATE TABLE IF NOT EXISTS admins (id TEXT PRIMARY KEY);
@@ -110,7 +111,7 @@ const itemOut = (r) => ({
 });
 const logOut = (r) => ({
   id: r.id, t: Number(r.t), code: r.code, type: r.type, to: r.to_name, from: r.from_name, loc: r.loc,
-  by: r.by_name, cond: r.cond, note: r.note,
+  by: r.by_name, cond: r.cond, note: r.note, method: r.method || null,
 });
 
 async function state(req) {
@@ -158,6 +159,14 @@ async function getItem(c, code, lock) {
   return r.rows[0] || null;
 }
 
+// Check-out / check-in must be confirmed by scanning the item's own barcode, unless an admin overrides.
+function verifyMethod(req, code) {
+  const m = req.body.method;
+  if (m === 'override') { if (!req.admin) throw new HttpErr(403, 'Only admins can override the scan.'); return 'override'; }
+  if (m === 'scan' && String(req.body.scanned || '').trim().toUpperCase() === code) return 'scan';
+  bad('Scan the item’s barcode to confirm.');
+}
+
 // ---------- routes
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 
@@ -192,13 +201,14 @@ app.get('/api/state', auth, wrap(async (req, res) => {
 app.post('/api/checkout', auth, wrap(async (req, res) => {
   const code = clean(req.body.code, 64).toUpperCase(), to = clean(req.body.to, 60);
   if (to.length < 2) bad('Enter who is getting it.');
+  const method = verifyMethod(req, code);
   const logId = await tx(async (c) => {
     const it = await getItem(c, code, true);
     if (!it) throw new HttpErr(404, `${code} isn't registered.`);
     const now = Date.now();
     await c.query(`UPDATE items SET status='out', holder=$2, last_to=$2, last_by=$3, last_at=$4 WHERE code=$1`, [code, to, req.user.name, now]);
-    const r = await c.query(`INSERT INTO log(t,code,type,to_name,from_name,by_name,by_id,prev) VALUES($1,$2,'out',$3,$4,$5,$6,$7) RETURNING id`,
-      [now, code, to, it.status === 'out' ? it.holder : null, req.user.name, req.user.id, JSON.stringify(it)]);
+    const r = await c.query(`INSERT INTO log(t,code,type,to_name,from_name,by_name,by_id,prev,method) VALUES($1,$2,'out',$3,$4,$5,$6,$7,$8) RETURNING id`,
+      [now, code, to, it.status === 'out' ? it.holder : null, req.user.name, req.user.id, JSON.stringify(it), method]);
     await remember(c, to);
     return r.rows[0].id;
   });
@@ -227,13 +237,14 @@ app.post('/api/checkin', auth, wrap(async (req, res) => {
   const cond = CONDS.includes(req.body.cond) ? req.body.cond : 'good';
   const note = cond === 'good' ? '' : clean(req.body.note, 300);
   if (!loc) bad('Pick where it is going.');
+  const method = verifyMethod(req, code);
   await tx(async (c) => {
     const it = await getItem(c, code, true);
     if (!it) throw new HttpErr(404, `${code} isn't registered.`);
     const now = Date.now();
     await c.query(`UPDATE items SET status='in', holder=NULL, loc=$2, cond=$3, notes=CASE WHEN $3='good' THEN notes WHEN $4<>'' THEN $4 ELSE notes END WHERE code=$1`, [code, loc, cond, note]);
-    await c.query(`INSERT INTO log(t,code,type,loc,from_name,by_name,by_id,cond,note,prev) VALUES($1,$2,'in',$3,$4,$5,$6,$7,$8,$9)`,
-      [now, code, loc, it.status === 'out' ? it.holder : null, req.user.name, req.user.id, cond, note, JSON.stringify(it)]);
+    await c.query(`INSERT INTO log(t,code,type,loc,from_name,by_name,by_id,cond,note,prev,method) VALUES($1,$2,'in',$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [now, code, loc, it.status === 'out' ? it.holder : null, req.user.name, req.user.id, cond, note, JSON.stringify(it), method]);
     await c.query(`INSERT INTO locations(name) SELECT $1::text WHERE NOT EXISTS (SELECT 1 FROM locations WHERE lower(name)=lower($1::text))`, [loc]);
   });
   await sendState(req, res);
