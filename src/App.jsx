@@ -175,7 +175,7 @@ export default function App() {
   };
 
   // ---------- scanning
-  // ---- 2-step check: every check-out / check-in needs the item's own barcode scanned (or an admin override).
+  // ---- 2-step check: check-in needs the item's own barcode scanned (or an admin override). Check-out doesn't.
   const sendCheckout = (code, to, method) => run('/checkout', { method: 'POST', body: { code, to, method, scanned: method === 'scan' ? code : undefined } });
   const sendCheckin = (code, loc, cond, note, method) => run('/checkin', { method: 'POST', body: { code, loc, cond, note, method, scanned: method === 'scan' ? code : undefined } });
   const needScan = (pending) => set({ sheet: 'verify', verify: { ...pending, err: '' } });
@@ -221,7 +221,7 @@ export default function App() {
       if (!s.batchTo) return set({ sheet: 'person', pendingCode: code, pendingViaScan: viaScan, personDraft: '' });
       if (it.status === 'out' && it.holder === s.batchTo) return toast(`${it.name} is already with ${s.batchTo}`);
       if (it.status === 'out') return set({ sheet: 'item', scanned: code, action: 'conflict', verified: viaScan ? code : null });
-      return viaScan ? checkoutBatch(code, s.batchTo) : needScan({ type: 'batch', code, to: s.batchTo });
+      return checkoutBatch(code, s.batchTo, false, viaScan ? 'scan' : null);
     }
     openItemSheet(code, s.mode === 'in' ? 'in' : 'lookup', viaScan);
   };
@@ -263,8 +263,7 @@ export default function App() {
   const confirmOut = async () => {
     const it = find(ui.scanned), to = ui.outTo.trim();
     if (!it || to.length < 2) return;
-    const p = { type: 'out', code: it.code, to };
-    if (ui.verified === it.code) runPending(p, 'scan'); else needScan(p);
+    runPending({ type: 'out', code: it.code, to }, ui.verified === it.code ? 'scan' : null);
   };
   const confirmIn = async () => {
     const it = find(ui.scanned), loc = ui.inCustom.trim() || ui.inLoc;
@@ -794,7 +793,7 @@ export default function App() {
     </>);
   } else if (ui.sheet === 'verify' && ui.verify) {
     const v = ui.verify, vi = items.find(i => i.code === v.code);
-    const what = v.type === 'in' ? `${v.move ? 'Move' : 'Check in'} to ${v.loc}` : `${v.reassigned ? 'Reassign' : 'Check out'} to ${v.to}`;
+    const what = `${v.move ? 'Move' : 'Check in'} to ${v.loc}`;
     const back = () => v.type === 'batch' ? set({ sheet: null, verify: null }) : set({ sheet: 'item', verify: null });
     sheet = (<>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
@@ -990,7 +989,7 @@ export default function App() {
         <button className="icon-btn" title="Details" onClick={() => openDetail(si.code)}><i className="ph ph-info" /></button>
       </div>
       <StatusCard item={si} />
-      {ui.action && ui.action !== 'lookup' && (ui.verified === si.code
+      {ui.action === 'in' && (ui.verified === si.code
         ? <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, color: 'var(--aci)', padding: '0 4px' }}><i className="ph-fill ph-check-circle" />Tag scanned</div>
         : <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, color: 'var(--mut)', padding: '0 4px' }}><i className="ph ph-barcode" />You’ll scan the tag to confirm</div>)}
       {si.cond !== 'good' && <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 13, color: 'var(--aci)', padding: '0 4px' }}><i className="ph ph-wrench" style={{ marginTop: 2 }} /><span>{COND[si.cond]}{si.notes ? ` — ${si.notes}` : ''}</span></div>}
@@ -1003,7 +1002,7 @@ export default function App() {
       {ui.action === 'conflict' && (<>
         <div style={{ fontSize: 14, lineHeight: 1.45, padding: '0 4px' }}>Still checked out to <b style={{ fontWeight: 600 }}>{si.holder}</b>. Hand it to {ui.batchTo} instead?</div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-          <button className="btn-p" style={{ height: 50, fontSize: 15 }} onClick={() => ui.verified === si.code ? checkoutBatch(si.code, ui.batchTo, true) : needScan({ type: 'batch', code: si.code, to: ui.batchTo, reassigned: true })}>{ui.verified === si.code ? 'Reassign' : 'Scan to reassign'}</button>
+          <button className="btn-p" style={{ height: 50, fontSize: 15 }} onClick={() => checkoutBatch(si.code, ui.batchTo, true, ui.verified === si.code ? 'scan' : null)}>Reassign</button>
           <button className="btn-s" onClick={() => set({ sheet: null })}>Skip</button>
         </div>
       </>)}
@@ -1011,7 +1010,7 @@ export default function App() {
         <span className="lbl" style={{ padding: '0 4px' }}>Check out to</span>
         <form onSubmit={e => { e.preventDefault(); confirmOut(); }}><input className="input" style={{ borderColor: 'var(--color-neutral-700)' }} value={ui.outTo} onChange={e => set({ outTo: e.target.value })} placeholder="Actor or crew member’s name" autoComplete="off" /></form>
         <div className="chips">{people.filter(n => !q || n.toLowerCase().includes(q)).slice(0, 8).map(n => <Chip key={n} on={n === ui.outTo} onClick={() => set({ outTo: n })}>{n}</Chip>)}</div>
-        <button className="btn-p" disabled={ui.outTo.trim().length < 2} onClick={confirmOut}><i className={ui.verified === si.code ? 'ph ph-arrow-up-right' : 'ph ph-barcode'} />{ui.verified === si.code ? '' : 'Scan to '}{ui.outTo.trim().length > 1 ? `${ui.verified === si.code ? 'Check' : 'check'} out to ${ui.outTo.trim().split(' ')[0]}` : (ui.verified === si.code ? 'Check out' : 'check out')}</button>
+        <button className="btn-p" disabled={ui.outTo.trim().length < 2} onClick={confirmOut}><i className="ph ph-arrow-up-right" />{ui.outTo.trim().length > 1 ? `Check out to ${ui.outTo.trim().split(' ')[0]}` : 'Check out'}</button>
       </>)}
       {ui.action === 'in' && (<>
         <span className="lbl" style={{ padding: '0 4px' }}>{si.status === 'in' ? 'Move it to' : 'Where is it going?'}</span>

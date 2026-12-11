@@ -159,7 +159,7 @@ async function getItem(c, code, lock) {
   return r.rows[0] || null;
 }
 
-// Check-out / check-in must be confirmed by scanning the item's own barcode, unless an admin overrides.
+// Check-in must be confirmed by scanning the item's own barcode, unless an admin overrides.
 function verifyMethod(req, code) {
   const m = req.body.method;
   if (m === 'override') { if (!req.admin) throw new HttpErr(403, 'Only admins can override the scan.'); return 'override'; }
@@ -201,7 +201,8 @@ app.get('/api/state', auth, wrap(async (req, res) => {
 app.post('/api/checkout', auth, wrap(async (req, res) => {
   const code = clean(req.body.code, 64).toUpperCase(), to = clean(req.body.to, 60);
   if (to.length < 2) bad('Enter who is getting it.');
-  const method = verifyMethod(req, code);
+  // Check-out doesn't need the scan; just record whether it was scanned.
+  const method = req.body.method === 'scan' && String(req.body.scanned || '').trim().toUpperCase() === code ? 'scan' : null;
   const logId = await tx(async (c) => {
     const it = await getItem(c, code, true);
     if (!it) throw new HttpErr(404, `${code} isn't registered.`);
